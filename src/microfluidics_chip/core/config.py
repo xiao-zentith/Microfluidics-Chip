@@ -146,7 +146,10 @@ class Stage1Config(BaseModel):
 class UNetModelConfig(BaseModel):
     """UNet 模型配置"""
     model_type: str = Field(default="dual_stream", description="模型类型 (dual_stream/single_stream)")
-    in_channels: int = Field(default=3, description="输入通道数")
+    # Legacy field: total model input channels (signal + reference stack)
+    in_channels: int = Field(default=12, description="总输入通道数（signal+reference）")
+    signal_channels: int = Field(default=3, description="Signal 输入通道数")
+    reference_channels: int = Field(default=9, description="Reference stack 输入通道数")
     out_channels: int = Field(default=3, description="输出通道数")
     features: List[int] = Field(default=[64, 128, 256, 512], description="特征通道数列表")
     device: str = Field(default="cuda", description="推理设备")
@@ -164,15 +167,45 @@ class Stage2Config(BaseModel):
     model: UNetModelConfig
     loss: ROILossConfig
     weights_path: Optional[str] = Field(default=None, description="UNet权重文件路径")
-    
-    # 训练数据配置
-    reference_chambers: List[int] = Field(
-        default=[0, 1, 2], 
-        description="基准腔室索引列表（用于双流UNet的参考输入）。例如：[0]表示只用空白腔，[0,1,2]表示使用3个基准腔"
+
+    # Reference policy
+    reference_policy: str = Field(
+        default="blank_plus_inner2_geometry",
+        description="reference 选择策略：blank_plus_inner2_geometry / fixed_indices"
     )
     reference_mode: str = Field(
         default="stack",
-        description="基准腔室组合模式: 'stack'=堆叠, 'average'=平均, 'concat'=通道拼接"
+        description="reference 组合模式（仅支持 stack）"
+    )
+    reference_chambers: Optional[List[int]] = Field(
+        default=None,
+        description="fixed_indices 模式下的索引（deprecated: stage2.reference_chambers）"
+    )
+
+    # Geometry-driven reference selection parameters
+    ref_perp_thr_ratio: float = Field(default=0.35, gt=0.0, description="轴向筛选 d_perp 阈值比例（乘 pitch）")
+    ref_ring_inner_ratio: float = Field(default=0.25, ge=0.0, le=1.0, description="亮度 ring ROI 内圈比例")
+    ref_ring_outer_ratio: float = Field(default=0.48, ge=0.0, le=1.0, description="亮度 ring ROI 外圈比例")
+    ref_intensity_margin: float = Field(default=0.0, ge=0.0, description="reference 亮度需高于 blank 的最小边际")
+    ref_weak_delta_tol: float = Field(default=0.03, ge=0.0, description="亮度弱置信容忍度（允许略低于blank）")
+    ref_pitch_px: Optional[float] = Field(default=None, description="可选：覆盖自动估计的 pitch（像素）")
+    blank_class_id: int = Field(default=0, description="双分类 YOLO 中 BLANK 类别ID")
+
+    # Lightweight geometry gate (no template dependency)
+    geometry_gate_enable: bool = Field(default=True, description="是否启用轻量几何异常 gate")
+    geometry_gate_allow_suspect: bool = Field(
+        default=False,
+        description="gate失败时是否仍允许继续推理（True=仅标记，False=默认skip）"
+    )
+    gate_outlier_k_mad: float = Field(default=5.0, gt=0.0, description="半径离群判定阈值系数 k*MAD")
+    gate_max_radius_ratio: float = Field(default=2.5, gt=1.0, description="max(r)/median(r) 上限")
+    gate_radial_cluster_balance_tol: int = Field(default=2, ge=0, description="径向3簇规模偏差容忍（相对4）")
+    gate_min_cluster_sep_ratio: float = Field(default=0.12, gt=0.0, description="径向簇最小分离比例（相对半径中位数）")
+
+    strict_weights: bool = Field(default=True, description="推理是否要求必须存在权重文件")
+    fail_on_reference_unresolved: bool = Field(
+        default=False,
+        description="无法解析 reference 时是否直接失败；False 时走 blank_only fallback"
     )
 
 
@@ -260,6 +293,9 @@ def get_default_config() -> MicrofluidicsConfig:
         stage2=Stage2Config(
             model=UNetModelConfig(
                 model_type="dual_stream",
+                in_channels=12,
+                signal_channels=3,
+                reference_channels=9,
                 device="cuda"
             ),
             loss=ROILossConfig(
@@ -268,7 +304,7 @@ def get_default_config() -> MicrofluidicsConfig:
                 lambda_cos=0.2
             ),
             weights_path="weights/unet/best_model.pth",
-            reference_chambers=[0, 1, 2],  # 默认使用3个基准腔室
+            reference_policy="blank_plus_inner2_geometry",
             reference_mode="stack"
         )
     )

@@ -103,6 +103,16 @@ class Stage1Output(BaseModel):
     n_det_raw: Optional[int] = None
     n_det_dedup: Optional[int] = None
     blank_valid: Optional[bool] = None
+    # Stage1 detection-order slices geometry contract
+    slice_centers_px: Optional[List[Tuple[float, float]]] = None
+    slice_crop_bboxes_px: Optional[List[Tuple[int, int, int, int]]] = None
+    slice_order: str = "detection_order"
+    blank_index: Optional[int] = None
+    detection_order_policy: Optional[str] = None
+    detections: Optional[List[Dict[str, Any]]] = None
+    raw_image_path: Optional[str] = None
+    stage1_status: Optional[str] = None
+    skip_reason: Optional[str] = None
     quality_metrics: Optional[Dict[str, Any]] = None
     quality_gate_passed: Optional[bool] = None
     detection_mode: str = "standard"
@@ -174,6 +184,76 @@ class Stage2Output(BaseModel):
 
 # ==================== 转换函数 ====================
 
+def _normalize_slice_centers(
+    result: Stage1Result,
+    qm: Dict[str, Any]
+) -> Optional[List[Tuple[float, float]]]:
+    centers = qm.get("slice_centers_px", qm.get("slice_centers_aligned"))
+    if isinstance(centers, list) and len(centers) >= len(result.chambers):
+        out: List[Tuple[float, float]] = []
+        for p in centers[:len(result.chambers)]:
+            if not isinstance(p, (list, tuple)) or len(p) < 2:
+                return None
+            out.append((float(p[0]), float(p[1])))
+        return out
+
+    # Fallback: detection-order centers from chambers
+    if isinstance(result.chambers, list) and len(result.chambers) > 0:
+        return [
+            (float(ch.center[0]), float(ch.center[1]))
+            for ch in result.chambers
+        ]
+    return None
+
+
+def _safe_int_0_11(value: Any) -> Optional[int]:
+    try:
+        x = int(value)
+    except Exception:
+        return None
+    if 0 <= x < 12:
+        return x
+    return None
+
+
+def _select_blank_index_from_chambers(
+    result: Stage1Result,
+    centers: Optional[List[Tuple[float, float]]]
+) -> Optional[int]:
+    if not isinstance(result.chambers, list) or len(result.chambers) == 0:
+        return None
+
+    dark_candidates = []
+    pts = None
+    if centers is not None and len(centers) >= len(result.chambers):
+        pts = np.asarray(centers[:len(result.chambers)], dtype=np.float32)
+
+    centroid = np.mean(pts, axis=0) if isinstance(pts, np.ndarray) and pts.shape[0] > 0 else None
+    max_radius = 1.0
+    if centroid is not None:
+        radii = np.linalg.norm(pts - centroid[None, :], axis=1)
+        max_radius = float(np.max(radii)) if np.isfinite(radii).any() else 1.0
+        if max_radius <= 1e-6:
+            max_radius = 1.0
+
+    for idx, chamber in enumerate(result.chambers):
+        if int(chamber.class_id) != 0:
+            continue
+        conf = float(chamber.confidence)
+        radius_norm = 0.0
+        if centroid is not None:
+            radius = float(np.linalg.norm(pts[idx] - centroid))
+            radius_norm = float(radius / max_radius)
+        # Primary: confidence; Secondary: outerness bonus.
+        score = conf + 0.05 * radius_norm
+        dark_candidates.append((score, conf, radius_norm, int(idx)))
+
+    if not dark_candidates:
+        return None
+
+    dark_candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    return int(dark_candidates[0][3])
+
 def stage1_result_to_output(
     result: Stage1Result,
     run_dir: "Path"  # 类型提示用引号避免循环导入
@@ -207,6 +287,16 @@ def stage1_result_to_output(
     n_det_raw = qm.get("n_det_raw")
     n_det_dedup = qm.get("n_det_dedup")
     blank_valid = qm.get("blank_valid")
+    slice_centers_px = _normalize_slice_centers(result, qm)
+    # 当前契约：stage1 切片顺序固定为 detection_order。
+    slice_order = "detection_order"
+
+    # blank_index 优先使用 YOLO dark 类（class_id==0）在检测序上的结果。
+    blank_index = _select_blank_index_from_chambers(result, slice_centers_px)
+    if blank_index is None:
+        blank_index = _safe_int_0_11(qm.get("blank_index"))
+    if blank_index is None:
+        blank_index = _safe_int_0_11(blank_id_pred)
     return Stage1Output(
         chip_id=result.chip_id,
         aligned_image_path="aligned.png",  # P2: 固定名称
@@ -236,6 +326,9 @@ def stage1_result_to_output(
         n_det_raw=(None if n_det_raw is None else int(n_det_raw)),
         n_det_dedup=(None if n_det_dedup is None else int(n_det_dedup)),
         blank_valid=(None if blank_valid is None else bool(blank_valid)),
+        slice_centers_px=slice_centers_px,
+        slice_order=slice_order,
+        blank_index=(None if blank_index is None else int(blank_index)),
         quality_metrics=result.quality_metrics,
         quality_gate_passed=result.quality_gate_passed,
         detection_mode=result.detection_mode,

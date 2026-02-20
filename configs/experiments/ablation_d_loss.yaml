@@ -15,7 +15,9 @@ description: "完整损失函数（ROI加权 + Cosine）"
 stage2:
   model:
     model_type: "dual_stream"
-    in_channels: 3
+    in_channels: 12
+    signal_channels: 3
+    reference_channels: 9
     out_channels: 3
     features: [64, 128, 256, 512]
   

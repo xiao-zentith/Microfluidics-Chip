@@ -105,7 +105,7 @@ class SingleStreamUNet(nn.Module):
         前向传播
         
         :param x_signal: 信号流输入 (B, 3, H, W)
-        :param x_ref: 参考流输入 (B, 3, H, W) - **忽略，仅保持接口兼容**
+        :param x_ref: 参考流输入 (B, 9, H, W) - **忽略，仅保持接口兼容**
         :return: 校正后的输出 (B, 3, H, W)
         
         注意：x_ref 参数被忽略，仅为保持与 RefGuidedUNet 相同的调用接口

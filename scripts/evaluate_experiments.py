@@ -53,10 +53,16 @@ def load_model_from_experiment(experiment_dir: Path, device: torch.device) -> to
     model_config = config.get("stage2", {}).get("model", {})
     model_type = model_config.get("model_type", "dual_stream")
     features = model_config.get("features", [64, 128, 256, 512])
+    signal_channels = model_config.get("signal_channels", 3)
+    reference_channels = model_config.get("reference_channels", 9)
     
     # 创建模型
     if model_type == "dual_stream":
-        model = RefGuidedUNet(features=features)
+        model = RefGuidedUNet(
+            signal_channels=signal_channels,
+            ref_channels=reference_channels,
+            features=features
+        )
     elif model_type == "single_stream":
         model = SingleStreamUNet(features=features)
     else:

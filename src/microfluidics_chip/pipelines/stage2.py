@@ -62,7 +62,9 @@ def run_stage2(
         chip_id=chip_id,
         chamber_slices=chamber_slices,
         config=config,
-        model=model
+        model=model,
+        stage1_metadata=stage1_output.model_dump(),
+        stage1_run_dir=stage1_run_dir,
     )
     
     # ==================== P2: 保存结果（固定文件名） ====================
@@ -117,22 +119,28 @@ def run_stage2_batch(
     
     logger.info("Initializing UNet model for batch processing...")
     model = RefGuidedUNet(
-        in_channels=config.model.in_channels,
+        signal_channels=config.model.signal_channels,
+        ref_channels=config.model.reference_channels,
         out_channels=config.model.out_channels,
         features=config.model.features
     ).to(device)
     
-    # 加载权重
-    if config.weights_path:
-        weights_path = Path(config.weights_path)
-        if weights_path.exists():
-            model.load_state_dict(torch.load(weights_path, map_location=device))
-            logger.info(f"Loaded weights from {weights_path}")
-        else:
-            logger.warning(f"Weights file not found: {weights_path}")
-    
+    # 加载权重（硬失败）
+    if not config.weights_path:
+        raise FileNotFoundError("Stage2 weights_path is required for batch inference")
+    weights_path = Path(config.weights_path)
+    if not weights_path.exists():
+        raise FileNotFoundError(f"Stage2 weights file not found: {weights_path}")
+    model.load_state_dict(torch.load(weights_path, map_location=device))
+    logger.info(f"Loaded weights from {weights_path}")
+
     model.eval()
-    logger.info("Model initialized successfully")
+    logger.info(
+        "Model initialized successfully (signal_channels=%d, ref_channels=%d, total_in=%d)",
+        int(config.model.signal_channels),
+        int(config.model.reference_channels),
+        int(config.model.signal_channels + config.model.reference_channels),
+    )
     
     # ==================== 批处理循环 ====================
     outputs = []
@@ -149,7 +157,17 @@ def run_stage2_batch(
             
             # 进度提示
             chip_id = stage1_dir.name
-            logger.info(f"✓ {chip_id} completed ({idx+1}/{len(stage1_dirs)})")
+            skipped = bool(
+                isinstance(output.correction_params, dict)
+                and output.correction_params.get("skipped", False)
+            )
+            if skipped:
+                logger.warning(
+                    f"△ {chip_id} skipped ({idx+1}/{len(stage1_dirs)}), "
+                    f"reason={output.correction_params.get('skipped_reason')}"
+                )
+            else:
+                logger.info(f"✓ {chip_id} completed ({idx+1}/{len(stage1_dirs)})")
             
         except Exception as e:
             chip_id = stage1_dir.name

@@ -17,10 +17,78 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 from tqdm import tqdm
 import random
-from typing import Tuple, Optional
+from typing import Dict, Tuple, Optional
 from ..core.logger import get_logger
+from .roi_utils import roi_psnr_torch
 
 logger = get_logger("stage2_correction.trainer")
+
+LOSS_COMPONENT_KEYS = (
+    "mse",
+    "cos",
+    "pseudoratio",
+    "logratio",
+    "ratio_valid_fraction",
+    "logratio_valid_fraction",
+)
+
+
+def _empty_loss_components() -> Dict[str, float]:
+    return {k: 0.0 for k in LOSS_COMPONENT_KEYS}
+
+
+def _parse_loss_output(
+    loss_output,
+    pred: torch.Tensor,
+    target: torch.Tensor,
+) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    """
+    Backward-compatible loss output parser.
+
+    Supported formats:
+    1) (total, component_dict)
+    2) (total, mse, cos)  # legacy ROIWeightedLoss
+    3) total_tensor
+    """
+    device = pred.device
+    dtype = pred.dtype
+
+    def _to_tensor(x, default: float = 0.0) -> torch.Tensor:
+        if isinstance(x, torch.Tensor):
+            return x
+        return torch.tensor(float(default if x is None else x), device=device, dtype=dtype)
+
+    comp = {k: torch.tensor(0.0, device=device, dtype=dtype) for k in LOSS_COMPONENT_KEYS}
+
+    if isinstance(loss_output, tuple):
+        if len(loss_output) >= 2 and isinstance(loss_output[1], dict):
+            total = _to_tensor(loss_output[0])
+            src = loss_output[1]
+            for k in LOSS_COMPONENT_KEYS:
+                comp[k] = _to_tensor(src.get(k, 0.0))
+            if "mse" not in src:
+                comp["mse"] = total.detach()
+            return total, comp
+
+        if len(loss_output) >= 3:
+            total = _to_tensor(loss_output[0])
+            comp["mse"] = _to_tensor(loss_output[1])
+            comp["cos"] = _to_tensor(loss_output[2])
+            return total, comp
+
+        if len(loss_output) == 1:
+            total = _to_tensor(loss_output[0])
+            comp["mse"] = total.detach()
+            return total, comp
+
+    if isinstance(loss_output, torch.Tensor):
+        total = loss_output
+        comp["mse"] = total.detach()
+        return total, comp
+
+    total = _to_tensor(loss_output, default=0.0)
+    comp["mse"] = total.detach()
+    return total, comp
 
 
 # ==================== 工具函数 ====================
@@ -39,6 +107,24 @@ def calculate_psnr(img1: torch.Tensor, img2: torch.Tensor) -> torch.Tensor:
     return 20 * torch.log10(1.0 / torch.sqrt(mse))
 
 
+def calculate_psnr_batch(img1: torch.Tensor, img2: torch.Tensor) -> torch.Tensor:
+    """
+    计算逐样本 PSNR，输入/输出:
+    - img1/img2: (B, C, H, W)
+    - return: (B,)
+    """
+    if img1.ndim != 4 or img2.ndim != 4:
+        raise ValueError(f"PSNR batch expects BCHW tensors, got {img1.shape}, {img2.shape}")
+    if img1.shape != img2.shape:
+        raise ValueError(f"PSNR batch shape mismatch: {img1.shape} vs {img2.shape}")
+
+    mse = torch.mean((img1 - img2) ** 2, dim=(1, 2, 3))
+    mse_safe = torch.clamp(mse, min=1e-12)
+    psnr = 20.0 * torch.log10(1.0 / torch.sqrt(mse_safe))
+    psnr = torch.where(mse <= 1e-12, torch.full_like(psnr, 100.0), psnr)
+    return psnr
+
+
 # ==================== 训练引擎 ====================
 
 def train_one_epoch(
@@ -48,7 +134,7 @@ def train_one_epoch(
     optimizer: torch.optim.Optimizer,
     device: torch.device,
     epoch: int
-) -> Tuple[float, float, float]:
+) -> Tuple[float, float, float, Dict[str, float]]:
     """
     训练一个 epoch
     
@@ -58,12 +144,11 @@ def train_one_epoch(
     :param optimizer: 优化器
     :param device: 设备
     :param epoch: 当前 epoch
-    :return: (avg_total_loss, avg_pixel_loss, avg_cos_loss)
+    :return: (avg_total_loss, avg_pixel_loss, avg_cos_loss, avg_components)
     """
     model.train()
     running_loss = 0.0
-    running_pix = 0.0
-    running_cos = 0.0
+    running_comp = _empty_loss_components()
     
     loop = tqdm(loader, desc=f"Epoch {epoch} [Train]")
     
@@ -73,28 +158,40 @@ def train_one_epoch(
         optimizer.zero_grad()
         output = model(signal, ref)
         
-        # 计算混合损失
-        loss, l_pix, l_cos = criterion(output, gt)
+        # 计算损失（兼容 legacy/composite 输出）
+        loss_out = criterion(output, gt)
+        loss, comp = _parse_loss_output(loss_out, pred=output, target=gt)
         
         loss.backward()
         optimizer.step()
         
         running_loss += loss.item()
-        running_pix += l_pix.item()
-        running_cos += l_cos.item()
+        for k in LOSS_COMPONENT_KEYS:
+            running_comp[k] += float(comp[k].item())
         
-        loop.set_postfix(loss=f"{loss.item():.4f}", pix=f"{l_pix.item():.4f}")
+        loop.set_postfix(
+            loss=f"{loss.item():.4f}",
+            mse=f"{float(comp['mse'].item()):.4f}",
+            ratio=f"{float(comp['pseudoratio'].item()):.4f}",
+        )
     
     count = len(loader)
-    return running_loss / count, running_pix / count, running_cos / count
+    avg_comp = {k: (running_comp[k] / count) for k in LOSS_COMPONENT_KEYS}
+    return (
+        running_loss / count,
+        avg_comp["mse"],
+        avg_comp["cos"],
+        avg_comp,
+    )
 
 
 def evaluate(
     model: torch.nn.Module,
     loader: DataLoader,
     criterion: torch.nn.Module,
-    device: torch.device
-) -> Tuple[float, float]:
+    device: torch.device,
+    roi_radius: int = 20,
+) -> Tuple[float, float, float, Dict[str, float]]:
     """
     验证模型
     
@@ -102,22 +199,46 @@ def evaluate(
     :param loader: 验证数据加载器
     :param criterion: 损失函数
     :param device: 设备
-    :return: (avg_loss, avg_psnr)
+    :return: (avg_loss, avg_psnr_full, avg_psnr_roi, avg_components)
     """
     model.eval()
     val_loss = 0.0
-    val_psnr = 0.0
+    val_psnr_full_sum = 0.0
+    val_psnr_roi_sum = 0.0
+    val_comp_sum = _empty_loss_components()
+    n_samples = 0
     
     with torch.no_grad():
         for signal, ref, gt in loader:
             signal, ref, gt = signal.to(device), ref.to(device), gt.to(device)
             output = model(signal, ref)
-            loss, _, _ = criterion(output, gt)
+            loss_out = criterion(output, gt)
+            loss, comp = _parse_loss_output(loss_out, pred=output, target=gt)
             
             val_loss += loss.item()
-            val_psnr += calculate_psnr(output, gt).item()
-    
-    return val_loss / len(loader), val_psnr / len(loader)
+            for k in LOSS_COMPONENT_KEYS:
+                val_comp_sum[k] += float(comp[k].item())
+            psnr_full_batch = calculate_psnr_batch(output, gt)
+            psnr_roi_batch = roi_psnr_torch(
+                pred=output,
+                target=gt,
+                roi_radius=int(roi_radius),
+                eps=1e-12,
+                max_val=1.0,
+            )
+            val_psnr_full_sum += float(psnr_full_batch.sum().item())
+            val_psnr_roi_sum += float(psnr_roi_batch.sum().item())
+            n_samples += int(output.shape[0])
+
+    if n_samples <= 0:
+        return float("nan"), float("nan"), float("nan"), _empty_loss_components()
+    avg_comp = {k: (val_comp_sum[k] / len(loader)) for k in LOSS_COMPONENT_KEYS}
+    return (
+        val_loss / len(loader),
+        val_psnr_full_sum / float(n_samples),
+        val_psnr_roi_sum / float(n_samples),
+        avg_comp,
+    )
 
 
 # ==================== 结果可视化 ====================
@@ -219,7 +340,8 @@ def plot_training_curves(history: dict, save_dir: Path):
     """
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
     
-    epochs = range(1, len(history['train_loss']) + 1)
+    n_epochs = len(history['train_loss'])
+    epochs = range(1, n_epochs + 1)
     
     # 1. Training Loss
     axes[0, 0].plot(epochs, history['train_loss'], 'b-', label='Train Loss', linewidth=2)
@@ -230,16 +352,20 @@ def plot_training_curves(history: dict, save_dir: Path):
     axes[0, 0].legend(fontsize=10)
     axes[0, 0].grid(True, alpha=0.3)
     
-    # 2. Validation PSNR
-    axes[0, 1].plot(epochs, history['val_psnr'], 'g-', linewidth=2)
+    # 2. Validation PSNR (Full + ROI)
+    val_psnr_full = history.get('val_psnr_full', history.get('val_psnr', []))
+    val_psnr_roi = history.get('val_psnr_roi', val_psnr_full)
+    axes[0, 1].plot(epochs, val_psnr_full, 'g-', linewidth=2, label='Val PSNR(full)')
+    axes[0, 1].plot(epochs, val_psnr_roi, 'm-', linewidth=2, label='Val PSNR(ROI)')
     axes[0, 1].set_xlabel('Epoch', fontsize=12)
     axes[0, 1].set_ylabel('PSNR (dB)', fontsize=12)
     axes[0, 1].set_title('Validation PSNR', fontsize=14, fontweight='bold')
     axes[0, 1].grid(True, alpha=0.3)
+    axes[0, 1].legend(fontsize=10)
     
-    # 标记最佳点
-    best_idx = np.argmax(history['val_psnr'])
-    best_psnr = history['val_psnr'][best_idx]
+    # 标记最佳点（以 ROI-PSNR 为准）
+    best_idx = int(np.argmax(val_psnr_roi))
+    best_psnr = float(val_psnr_roi[best_idx])
     axes[0, 1].scatter([best_idx + 1], [best_psnr], color='red', s=100, zorder=5)
     axes[0, 1].annotate(
         f'Best: {best_psnr:.2f} dB\n(Epoch {best_idx + 1})',
@@ -252,8 +378,14 @@ def plot_training_curves(history: dict, save_dir: Path):
     )
     
     # 3. Loss Components (Train)
-    axes[1, 0].plot(epochs, history['train_pixel_loss'], 'b-', label='Pixel Loss', linewidth=2)
-    axes[1, 0].plot(epochs, history['train_cos_loss'], 'r-', label='Cosine Loss', linewidth=2)
+    axes[1, 0].plot(epochs, history.get('train_pixel_loss', []), 'b-', label='MSE', linewidth=2)
+    axes[1, 0].plot(epochs, history.get('train_cos_loss', []), 'r-', label='Cosine', linewidth=2)
+    train_ratio = history.get('train_loss_pseudoratio', [])
+    train_logratio = history.get('train_loss_logratio', [])
+    if len(train_ratio) == n_epochs:
+        axes[1, 0].plot(range(1, len(train_ratio) + 1), train_ratio, 'g-', label='PseudoRatio', linewidth=1.5)
+    if len(train_logratio) == n_epochs:
+        axes[1, 0].plot(range(1, len(train_logratio) + 1), train_logratio, 'm-', label='LogRatio', linewidth=1.5)
     axes[1, 0].set_xlabel('Epoch', fontsize=12)
     axes[1, 0].set_ylabel('Loss', fontsize=12)
     axes[1, 0].set_title('Training Loss Components', fontsize=14, fontweight='bold')
@@ -321,12 +453,31 @@ def train_model(
         'train_loss': [],
         'train_pixel_loss': [],
         'train_cos_loss': [],
+        'train_loss_pseudoratio': [],
+        'train_loss_logratio': [],
+        'train_ratio_valid_fraction': [],
+        'train_logratio_valid_fraction': [],
         'val_loss': [],
-        'val_psnr': [],
-        'learning_rate': []
+        'val_loss_mse': [],
+        'val_loss_cos': [],
+        'val_loss_pseudoratio': [],
+        'val_loss_logratio': [],
+        'val_ratio_valid_fraction': [],
+        'val_logratio_valid_fraction': [],
+        'val_psnr': [],  # backward-compatible alias (full PSNR)
+        'val_psnr_full': [],
+        'val_psnr_roi': [],
+        'learning_rate': [],
+        'scheduler_metric': [],
+        'scheduler_bad_epochs': [],
+        'scheduler_patience': [],
+        'lr_before_step': [],
+        'lr_after_step': [],
+        'lr_changed': [],
     }
     
-    best_psnr = 0.0
+    best_roi_psnr = 0.0
+    best_psnr_full_at_best = 0.0
     best_epoch = 0
     
     logger.info(f"Starting training for {epochs} epochs")
@@ -334,37 +485,51 @@ def train_model(
     
     for epoch in range(1, epochs + 1):
         # Train
-        t_loss, t_pix, t_cos = train_one_epoch(
+        t_loss, t_pix, t_cos, t_comp = train_one_epoch(
             model, train_loader, criterion, optimizer, device, epoch
         )
         
         # Validation
-        v_loss, v_psnr = evaluate(model, val_loader, criterion, device)
+        v_loss, v_psnr_full, v_psnr_roi, v_comp = evaluate(
+            model=model,
+            loader=val_loader,
+            criterion=criterion,
+            device=device,
+            roi_radius=int(getattr(criterion, "roi_radius", 20)),
+        )
         
         # 记录历史
         history['train_loss'].append(t_loss)
         history['train_pixel_loss'].append(t_pix)
         history['train_cos_loss'].append(t_cos)
+        history['train_loss_pseudoratio'].append(float(t_comp['pseudoratio']))
+        history['train_loss_logratio'].append(float(t_comp['logratio']))
+        history['train_ratio_valid_fraction'].append(float(t_comp['ratio_valid_fraction']))
+        history['train_logratio_valid_fraction'].append(float(t_comp['logratio_valid_fraction']))
         history['val_loss'].append(v_loss)
-        history['val_psnr'].append(v_psnr)
+        history['val_loss_mse'].append(float(v_comp['mse']))
+        history['val_loss_cos'].append(float(v_comp['cos']))
+        history['val_loss_pseudoratio'].append(float(v_comp['pseudoratio']))
+        history['val_loss_logratio'].append(float(v_comp['logratio']))
+        history['val_ratio_valid_fraction'].append(float(v_comp['ratio_valid_fraction']))
+        history['val_logratio_valid_fraction'].append(float(v_comp['logratio_valid_fraction']))
+        history['val_psnr'].append(v_psnr_full)
+        history['val_psnr_full'].append(v_psnr_full)
+        history['val_psnr_roi'].append(v_psnr_roi)
         history['learning_rate'].append(optimizer.param_groups[0]['lr'])
-        
-        # Log
-        logger.info(
-            f"Epoch {epoch}/{epochs} - "
-            f"Train Loss: {t_loss:.4f} | "
-            f"Val Loss: {v_loss:.4f} | "
-            f"Val PSNR: {v_psnr:.2f} dB | "
-            f"LR: {optimizer.param_groups[0]['lr']:.2e}"
-        )
-        
-        # Save Best
-        if v_psnr > best_psnr:
-            best_psnr = v_psnr
+
+        # Save Best (ROI-PSNR priority)
+        if v_psnr_roi > best_roi_psnr:
+            best_roi_psnr = v_psnr_roi
+            best_psnr_full_at_best = v_psnr_full
             best_epoch = epoch
             model_path = save_dir / "best_model.pth"
             torch.save(model.state_dict(), model_path)
-            logger.info(f"*** Best Model Saved (PSNR: {best_psnr:.2f} dB) ***")
+            logger.info(
+                "*** Best Model Saved (ROI-PSNR: %.2f dB, Full-PSNR: %.2f dB) ***",
+                best_roi_psnr,
+                best_psnr_full_at_best,
+            )
         
         # Visualize
         if epoch % visualize_every == 0:
@@ -372,22 +537,76 @@ def train_model(
                 model, val_loader.dataset, device, epoch, save_dir
             )
         
-        # Update LR (monitor PSNR)
-        scheduler.step(v_psnr)
+        # Update LR (monitor ROI-PSNR) and log scheduler explainability info.
+        scheduler_metric = float(v_psnr_roi)
+        lr_before = float(optimizer.param_groups[0]['lr'])
+        scheduler.step(scheduler_metric)
+        lr_after = float(optimizer.param_groups[0]['lr'])
+        lr_changed = bool(abs(lr_after - lr_before) > 1e-15)
+        bad_epochs = int(getattr(scheduler, "num_bad_epochs", -1))
+        patience = int(getattr(scheduler, "patience", -1))
+        history['scheduler_metric'].append(scheduler_metric)
+        history['scheduler_bad_epochs'].append(bad_epochs)
+        history['scheduler_patience'].append(patience)
+        history['lr_before_step'].append(lr_before)
+        history['lr_after_step'].append(lr_after)
+        history['lr_changed'].append(int(lr_changed))
+
+        # Log
+        logger.info(
+            "Epoch %d/%d - Train Loss: %.4f | Train comp[mse/cos/ratio/logratio]=%.4f/%.4f/%.4f/%.4f | "
+            "Train valid[r/l]=%.3f/%.3f | "
+            "Val Loss: %.4f | Val comp[mse/cos/ratio/logratio]=%.4f/%.4f/%.4f/%.4f | "
+            "Val valid[r/l]=%.3f/%.3f | "
+            "Val PSNR(full): %.2f dB | Val PSNR(ROI): %.2f dB | "
+            "Scheduler metric: %.2f | Scheduler bad_epochs/patience: %d/%d | "
+            "Best ROI-PSNR so far: %.2f dB | LR before/after: %.2e -> %.2e | LR changed: %s",
+            epoch,
+            epochs,
+            t_loss,
+            float(t_comp["mse"]),
+            float(t_comp["cos"]),
+            float(t_comp["pseudoratio"]),
+            float(t_comp["logratio"]),
+            float(t_comp["ratio_valid_fraction"]),
+            float(t_comp["logratio_valid_fraction"]),
+            v_loss,
+            float(v_comp["mse"]),
+            float(v_comp["cos"]),
+            float(v_comp["pseudoratio"]),
+            float(v_comp["logratio"]),
+            float(v_comp["ratio_valid_fraction"]),
+            float(v_comp["logratio_valid_fraction"]),
+            v_psnr_full,
+            v_psnr_roi,
+            scheduler_metric,
+            bad_epochs,
+            patience,
+            best_roi_psnr,
+            lr_before,
+            lr_after,
+            "yes" if lr_changed else "no",
+        )
     
     # 训练结束后绘制曲线
     logger.info("=" * 60)
     logger.info("Training complete! Generating training curves...")
     plot_training_curves(history, save_dir)
     
-    logger.info(f"Best PSNR: {best_psnr:.2f} dB at epoch {best_epoch}")
+    logger.info(
+        "Best ROI-PSNR: %.2f dB (Full-PSNR@best=%.2f dB) at epoch %d",
+        best_roi_psnr,
+        best_psnr_full_at_best,
+        best_epoch,
+    )
     logger.info(f"All results saved to: {save_dir}")
     logger.info("=" * 60)
     
     return {
-        'best_psnr': best_psnr,
+        'best_psnr': best_roi_psnr,  # backward-compatible key
+        'best_psnr_roi': best_roi_psnr,
+        'best_psnr_full_at_best': best_psnr_full_at_best,
         'best_epoch': best_epoch,
         'final_epoch': epochs,
         'history': history
     }
-

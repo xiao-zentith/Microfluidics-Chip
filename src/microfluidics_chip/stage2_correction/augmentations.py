@@ -13,8 +13,17 @@ Stage2 UNet 在线数据增强模块 (v1.2)
 """
 
 import numpy as np
+from dataclasses import dataclass
 from typing import Tuple, Optional
 import random
+
+
+@dataclass(frozen=True)
+class AugOp:
+    """Deterministic geometric op sampled once and reused for (signal, ref, gt)."""
+    flip_lr: bool
+    flip_ud: bool
+    rot_k: int  # 0..3
 
 
 class GeometricAugmentation:
@@ -36,6 +45,27 @@ class GeometricAugmentation:
         """
         self.flip_prob = flip_prob
         self.rotate90 = rotate90
+
+    def sample_op(self) -> AugOp:
+        """Sample one geometric op. The same op must be reused across all tensors."""
+        flip_lr = bool(random.random() < self.flip_prob)
+        flip_ud = bool(random.random() < self.flip_prob)
+        rot_k = int(random.choice([0, 1, 2, 3])) if self.rotate90 else 0
+        return AugOp(flip_lr=flip_lr, flip_ud=flip_ud, rot_k=rot_k)
+
+    @staticmethod
+    def apply_op(arr: np.ndarray, op: AugOp) -> np.ndarray:
+        """
+        Apply geometric op on spatial axes only (H, W), keep channel axis unchanged.
+        """
+        out = arr
+        if bool(op.flip_lr):
+            out = np.flip(out, axis=1)
+        if bool(op.flip_ud):
+            out = np.flip(out, axis=0)
+        if int(op.rot_k) > 0:
+            out = np.rot90(out, int(op.rot_k), axes=(0, 1))
+        return out.copy()
     
     def __call__(
         self,
@@ -47,31 +77,16 @@ class GeometricAugmentation:
         应用同步几何增强
         
         :param signal: 待校正图像 (H, W, 3) float32 [0, 1]
-        :param ref: 参考图像 (H, W, 3) float32 [0, 1]
+        :param ref: 参考图像 (H, W, C) float32 [0, 1]
         :param gt: Ground Truth (H, W, 3) float32 [0, 1]
         :return: 增强后的 (signal, ref, gt)
         """
-        # 水平翻转
-        if random.random() < self.flip_prob:
-            signal = np.fliplr(signal).copy()
-            ref = np.fliplr(ref).copy()
-            gt = np.fliplr(gt).copy()
-        
-        # 垂直翻转
-        if random.random() < self.flip_prob:
-            signal = np.flipud(signal).copy()
-            ref = np.flipud(ref).copy()
-            gt = np.flipud(gt).copy()
-        
-        # 90°旋转 (k次90度)
-        if self.rotate90:
-            k = random.choice([0, 1, 2, 3])
-            if k > 0:
-                signal = np.rot90(signal, k).copy()
-                ref = np.rot90(ref, k).copy()
-                gt = np.rot90(gt, k).copy()
-        
-        return signal, ref, gt
+        op = self.sample_op()
+        return (
+            self.apply_op(signal, op),
+            self.apply_op(ref, op),
+            self.apply_op(gt, op),
+        )
 
 
 # ========== 便捷函数 ==========

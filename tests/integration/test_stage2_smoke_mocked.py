@@ -120,11 +120,11 @@ def test_p1_relative_path_loading(temp_output_dir, mock_chamber_slices):
 
 def test_unet_model_structure():
     """测试 UNet 模型结构"""
-    model = RefGuidedUNet(in_channels=3, out_channels=3, features=[64, 128, 256, 512])
+    model = RefGuidedUNet(signal_channels=3, ref_channels=9, out_channels=3, features=[64, 128, 256, 512])
     
     # 测试前向传播
     signal = torch.randn(2, 3, 80, 80)
-    ref = torch.randn(2, 3, 80, 80)
+    ref = torch.randn(2, 9, 80, 80)
     
     output = model(signal, ref)
     

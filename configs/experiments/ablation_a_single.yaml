@@ -11,6 +11,8 @@ stage2:
   model:
     model_type: "single_stream"  # 使用 SingleStreamUNet（关键差异）
     in_channels: 3
+    signal_channels: 3
+    reference_channels: 9
     out_channels: 3
     features: [64, 128, 256, 512]
   

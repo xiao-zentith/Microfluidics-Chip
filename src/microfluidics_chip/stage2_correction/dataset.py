@@ -4,7 +4,7 @@
 数据格式：
 - npz 文件包含三个 key:
   - 'target_in': 待校正图像 (N, H, W, 3) float32 [0, 1]
-  - 'ref_in': 参考图像 (N, H, W, 3) float32 [0, 1]
+  - 'ref_in': 参考图像 (N, H, W, 9) float32 [0, 1]
   - 'labels': 真值图像 (N, H, W, 3) float32 [0, 1]
 
 v1.2 更新:
@@ -16,9 +16,9 @@ import torch
 from torch.utils.data import Dataset
 import numpy as np
 from pathlib import Path
-from typing import Tuple, Literal, Optional
+from typing import Tuple, Literal
 
-from .augmentations import GeometricAugmentation, get_train_augmentation, get_val_augmentation
+from .augmentations import GeometricAugmentation, get_train_augmentation
 
 
 class MicrofluidicDataset(Dataset):
@@ -67,10 +67,35 @@ class MicrofluidicDataset(Dataset):
         print(f"[*] Loading data from {npz_path} ...")
         data = np.load(npz_path, allow_pickle=True)
         
-        # 读取数据 (N, H, W, 3) -> float32 [0, 1]
+        # 读取数据
         self.target_in = data['target_in']  # 待校正图像
-        self.ref_in = data['ref_in']        # 参考图像
+        self.ref_in = data['ref_in']        # 参考图像 (9ch stack)
         self.labels = data['labels']        # 真值图像
+
+        # 基本格式校验
+        if self.target_in.ndim != 4 or self.target_in.shape[-1] != 3:
+            raise ValueError(f"target_in shape must be (N,H,W,3), got {self.target_in.shape}")
+        if self.labels.ndim != 4 or self.labels.shape[-1] != 3:
+            raise ValueError(f"labels shape must be (N,H,W,3), got {self.labels.shape}")
+        if self.ref_in.ndim != 4 or self.ref_in.shape[-1] != 9:
+            raise ValueError(
+                f"ref_in shape must be (N,H,W,9) for stack mode, got {self.ref_in.shape}"
+            )
+        if (
+            self.target_in.shape[0] != self.ref_in.shape[0]
+            or self.target_in.shape[0] != self.labels.shape[0]
+            or self.target_in.shape[1] != self.ref_in.shape[1]
+            or self.target_in.shape[2] != self.ref_in.shape[2]
+            or self.target_in.shape[1] != self.labels.shape[1]
+            or self.target_in.shape[2] != self.labels.shape[2]
+        ):
+            raise ValueError(
+                "target_in/ref_in/labels must align on N/H/W dimensions: "
+                f"{self.target_in.shape}, {self.ref_in.shape}, {self.labels.shape}"
+            )
+
+        if not (0.0 <= split_ratio <= 1.0):
+            raise ValueError(f"split_ratio must be in [0,1], got {split_ratio}")
         
         total = len(self.target_in)
         split_idx = int(total * split_ratio)
@@ -83,6 +108,8 @@ class MicrofluidicDataset(Dataset):
         
         # 设置数据增强 (v1.2: 仅几何增强)
         self.mode = mode
+        if mode != 'train' and augment:
+            print(f"[{mode.upper()}] augment=True ignored; val/test augment forced OFF")
         self.augment = augment and mode == 'train'  # 仅训练集增强
         self.transform = None
         
@@ -104,7 +131,7 @@ class MicrofluidicDataset(Dataset):
         
         :param idx: 索引
         :return: (signal_tensor, ref_tensor, gt_tensor)
-                 每个都是 (3, H, W) float32 tensor
+                 signal/gt: (3, H, W), ref: (9, H, W)
         """
         real_idx = self.indices[idx]
         
@@ -113,9 +140,13 @@ class MicrofluidicDataset(Dataset):
         img_ref = self.ref_in[real_idx].copy()
         img_gt = self.labels[real_idx].copy()
         
-        # 在线几何增强（如果启用）
+        # 在线几何增强（如果启用）:
+        # sample one op and apply to (signal/ref/gt) synchronously.
         if self.augment and self.transform is not None:
-            img_signal, img_ref, img_gt = self.transform(img_signal, img_ref, img_gt)
+            op = self.transform.sample_op()
+            img_signal = self.transform.apply_op(img_signal, op)
+            img_ref = self.transform.apply_op(img_ref, op)
+            img_gt = self.transform.apply_op(img_gt, op)
         
         # 转换为 PyTorch Tensor 并调整维度 (H, W, 3) -> (3, H, W)
         signal_tensor = torch.from_numpy(img_signal).permute(2, 0, 1).float()

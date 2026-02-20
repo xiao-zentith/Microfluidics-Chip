@@ -305,38 +305,43 @@ class CrossGeometryEngine:
         # ==================== Step 4: 变换坐标 & 切片 ====================
         patches = []
         slice_points_real = []  # (x, y, cls)
-        
-        for i in range(4):
-            # 顺序：N -> E -> S -> W
-            real_idx = (blank_arm_idx + i) % 4
-            pts = arms[real_idx]
-            
-            # 变换坐标
-            raw_coords = np.array([p['pt'] for p in pts], dtype=np.float32).reshape(-1, 1, 2)
-            transformed_coords = cv2.transform(raw_coords, M).reshape(-1, 2)
-            
-            # 提取切片（保持身份信息）
-            for j, (tx, ty) in enumerate(transformed_coords):
-                cls_id = pts[j]['cls']
-                slice_points_real.append((tx, ty, cls_id))
-                
-                # 切片裁剪
-                x1, y1 = int(tx - self.config.crop_radius), int(ty - self.config.crop_radius)
-                x2, y2 = int(tx + self.config.crop_radius), int(ty + self.config.crop_radius)
-                
-                patch = aligned_image[
-                    max(0, y1):min(self.config.canvas_size, y2),
-                    max(0, x1):min(self.config.canvas_size, x2)
-                ]
-                
-                # 尺寸校正
-                if patch.size == 0:
-                    logger.warning(f"Empty patch for chamber {i} (tx={tx:.1f}, ty={ty:.1f}). Filling black.")
-                    patch = np.zeros((self.config.slice_size[1], self.config.slice_size[0], 3), dtype=np.uint8)
-                elif patch.shape[0] != self.config.slice_size[0] or patch.shape[1] != self.config.slice_size[1]:
-                    patch = cv2.resize(patch, self.config.slice_size)
-                
-                patches.append(patch)
+        slice_bboxes_clipped = []
+        slice_bboxes_unclipped = []
+        r = int(self.config.crop_radius)
+
+        # detection-order contract: slice index must align with detector output order.
+        n_keep = min(12, len(keypoints))
+        raw_coords = np.asarray(keypoints[:n_keep], dtype=np.float32).reshape(-1, 1, 2)
+        transformed_coords = cv2.transform(raw_coords, M).reshape(-1, 2)
+
+        for idx, (tx, ty) in enumerate(transformed_coords):
+            cls_id = int(classes[idx]) if idx < len(classes) else int(self.config.class_id_lit)
+            slice_points_real.append((tx, ty, cls_id))
+
+            x1, y1 = int(tx - r), int(ty - r)
+            x2, y2 = int(tx + r), int(ty + r)
+            cx1 = max(0, x1)
+            cy1 = max(0, y1)
+            cx2 = min(self.config.canvas_size, x2)
+            cy2 = min(self.config.canvas_size, y2)
+            slice_bboxes_unclipped.append([int(x1), int(y1), int(x2), int(y2)])
+            slice_bboxes_clipped.append([int(cx1), int(cy1), int(cx2), int(cy2)])
+
+            patch = aligned_image[
+                cy1:cy2,
+                cx1:cx2
+            ]
+
+            if patch.size == 0:
+                logger.warning(
+                    "Empty patch for chamber %d (tx=%.1f, ty=%.1f). Filling black.",
+                    idx, tx, ty
+                )
+                patch = np.zeros((self.config.slice_size[1], self.config.slice_size[0], 3), dtype=np.uint8)
+            elif patch.shape[0] != self.config.slice_size[0] or patch.shape[1] != self.config.slice_size[1]:
+                patch = cv2.resize(patch, self.config.slice_size)
+
+            patches.append(patch)
         
         chamber_slices = np.array(patches)
         
@@ -361,9 +366,18 @@ class CrossGeometryEngine:
             "blank_arm_index": int(blank_arm_idx),
             "rotation_angle": float(rotation_angle),
             "scale_factor": float(scale_factor),
+            "slice_order": "detection_order",
+            "slice_center_frame": "aligned",
+            "slice_centers_px": [
+                [float(x), float(y)] for (x, y, _) in slice_points_real
+            ],
             "slice_centers_aligned": [
                 [float(x), float(y)] for (x, y, _) in slice_points_real
             ],
+            "slice_crop_bboxes_px": slice_bboxes_clipped,
+            "slice_crop_bboxes_unclipped_px": slice_bboxes_unclipped,
+            "crop_radius_px": float(self.config.crop_radius),
+            "slice_size_px": [int(self.config.slice_size[0]), int(self.config.slice_size[1])],
         }
         
         logger.debug(f"Processed: rotation={rotation_angle:.2f}°, scale={scale_factor:.3f}")
@@ -478,7 +492,23 @@ class CrossGeometryEngine:
 
         # canonical slices (主输出)
         canonical_slices: List[np.ndarray] = []
+        canonical_bboxes_clipped: List[List[int]] = []
+        canonical_bboxes_unclipped: List[List[int]] = []
+        cr = int(self.config.crop_radius)
         for (cx, cy) in canonical_pts:
+            x1 = int(round(float(cx) - cr))
+            y1 = int(round(float(cy) - cr))
+            x2 = int(round(float(cx) + cr))
+            y2 = int(round(float(cy) + cr))
+            canonical_bboxes_unclipped.append([int(x1), int(y1), int(x2), int(y2)])
+            canonical_bboxes_clipped.append(
+                [
+                    int(max(0, x1)),
+                    int(max(0, y1)),
+                    int(min(self.config.canvas_size, x2)),
+                    int(min(self.config.canvas_size, y2)),
+                ]
+            )
             canonical_slices.append(self._crop_patch(aligned, float(cx), float(cy)))
         chamber_slices = np.asarray(canonical_slices)
 
@@ -593,6 +623,9 @@ class CrossGeometryEngine:
         self.last_process_debug = {
             "mode": "template_canonical",
             "slice_mode": "canonical",
+            "slice_order": "detection_order",
+            "slice_center_frame": "aligned",
+            "slice_centers_px": canonical_pts.tolist(),
             "transform_type": transform_type,
             "transform_matrix_raw_to_canonical": M.tolist(),
             "inverse_transform_matrix_canonical_to_raw": invM.tolist() if invM is not None else None,
@@ -600,6 +633,10 @@ class CrossGeometryEngine:
             "fitted_points_raw": final_raw.tolist(),
             "topology_fitted_points_raw": topology_fitted_raw.tolist(),
             "canonical_points": canonical_pts.tolist(),
+            "slice_crop_bboxes_px": canonical_bboxes_clipped,
+            "slice_crop_bboxes_unclipped_px": canonical_bboxes_unclipped,
+            "crop_radius_px": float(self.config.crop_radius),
+            "slice_size_px": [int(self.config.slice_size[0]), int(self.config.slice_size[1])],
             "projected_raw_points": projected_raw.tolist(),
             "template_ids": template_ids,
             "semantic_order_clockwise_from_blank": semantic_order,
@@ -639,8 +676,24 @@ class CrossGeometryEngine:
             radius = float(np.clip(0.55 * pitch_final, 12.0, 96.0))
 
         slices: List[np.ndarray] = []
+        slice_bboxes_clipped: List[List[int]] = []
+        slice_bboxes_unclipped: List[List[int]] = []
+        ih, iw = int(img.shape[0]), int(img.shape[1])
         for i in range(12):
             cx, cy = final_raw[i]
+            x1 = int(round(float(cx) - radius))
+            y1 = int(round(float(cy) - radius))
+            x2 = int(round(float(cx) + radius))
+            y2 = int(round(float(cy) + radius))
+            slice_bboxes_unclipped.append([int(x1), int(y1), int(x2), int(y2)])
+            slice_bboxes_clipped.append(
+                [
+                    int(max(0, x1)),
+                    int(max(0, y1)),
+                    int(min(iw, x2)),
+                    int(min(ih, y2)),
+                ]
+            )
             slices.append(self._crop_patch_with_radius(img, float(cx), float(cy), radius=radius))
         chamber_slices = np.asarray(slices)
         aligned = img.copy()
@@ -709,6 +762,9 @@ class CrossGeometryEngine:
         self.last_process_debug = {
             "mode": "det_fallback",
             "slice_mode": "det_fallback",
+            "slice_order": "detection_order",
+            "slice_center_frame": "raw",
+            "slice_centers_px": final_raw.tolist(),
             "transform_type": transform_type,
             "transform_matrix_raw_to_canonical": matrix.tolist() if matrix is not None else None,
             "inverse_transform_matrix_canonical_to_raw": inv_matrix.tolist() if inv_matrix is not None else None,
@@ -716,6 +772,9 @@ class CrossGeometryEngine:
             "fitted_points_raw": final_raw.tolist(),
             "topology_fitted_points_raw": topology_fitted_raw.tolist(),
             "canonical_points": canonical_pts.tolist(),
+            "slice_crop_bboxes_px": slice_bboxes_clipped,
+            "slice_crop_bboxes_unclipped_px": slice_bboxes_unclipped,
+            "slice_size_px": [int(chamber_slices.shape[1]), int(chamber_slices.shape[2])],
             "projected_raw_points": final_raw.tolist(),
             "template_ids": canonical_context.get("template_ids") or [str(i) for i in range(12)],
             "semantic_order_clockwise_from_blank": canonical_context.get("semantic_order_clockwise_from_blank") or [],

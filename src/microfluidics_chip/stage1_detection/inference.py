@@ -108,6 +108,13 @@ def infer_stage1_from_detections(
             "geometry_slice_center_offset_mean_px": gdbg.get("slice_center_offset_mean_px"),
             "geometry_slice_center_offset_max_px": gdbg.get("slice_center_offset_max_px"),
             "geometry_n_inliers_transform": gdbg.get("n_inliers_transform"),
+            # Stage1 -> Stage2 detection-order geometry contract
+            "slice_order": gdbg.get("slice_order", "detection_order"),
+            "slice_center_frame": gdbg.get("slice_center_frame"),
+            "slice_centers_px": gdbg.get("slice_centers_px"),
+            "slice_crop_bboxes_px": gdbg.get("slice_crop_bboxes_px"),
+            "crop_radius_px": gdbg.get("crop_radius_px"),
+            "slice_size_px": gdbg.get("slice_size_px"),
         }
         if merged_metrics is None:
             merged_metrics = {}

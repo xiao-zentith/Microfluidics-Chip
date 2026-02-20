@@ -95,7 +95,9 @@ stage1:
 stage2:
   model:
     model_type: "dual_stream"
-    in_channels: 3
+    in_channels: 12
+    signal_channels: 3
+    reference_channels: 9
     out_channels: 3
     features: [64, 128, 256, 512]
     device: "cuda"
@@ -107,6 +109,18 @@ stage2:
   
   weights_path: "weights/unet/best_model.pth"  # UNet correction weights path
   
-  # 训练数据配置（用于对比实验）
-  reference_chambers: [0, 1, 2]  # 基准腔室索引：[0]=仅空白腔, [0,1,2]=3个基准腔
-  reference_mode: "stack"         # 组合模式：stack=堆叠, average=平均
+  # Reference 选择配置（默认：BLANK + 同臂内侧2点）
+  reference_policy: "blank_plus_inner2_geometry"
+  reference_mode: "stack"
+  ref_perp_thr_ratio: 0.35
+  ref_ring_inner_ratio: 0.25
+  ref_ring_outer_ratio: 0.48
+  ref_intensity_margin: 0.0
+  ref_weak_delta_tol: 0.03
+  geometry_gate_enable: true
+  geometry_gate_allow_suspect: false
+  gate_outlier_k_mad: 5.0
+  gate_max_radius_ratio: 2.5
+  gate_radial_cluster_balance_tol: 2
+  gate_min_cluster_sep_ratio: 0.12
+  strict_weights: true

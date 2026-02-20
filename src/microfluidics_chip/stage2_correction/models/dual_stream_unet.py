@@ -101,26 +101,30 @@ class RefGuidedUNet(nn.Module):
     3. Feature Fusion: 在瓶颈层融合两路特征
     4. Decoder: 通过跳跃连接恢复空间细节
     
-    :param in_channels: 输入通道数（默认3，RGB）
+    :param signal_channels: Signal 输入通道数（默认3，RGB）
+    :param ref_channels: Reference 输入通道数（默认9，stack: blank/ref2/ref1）
     :param out_channels: 输出通道数（默认3，RGB）
     :param features: 特征通道数列表
     """
     def __init__(
         self,
-        in_channels: int = 3,
+        signal_channels: int = 3,
+        ref_channels: int = 9,
         out_channels: int = 3,
         features: List[int] = [64, 128, 256, 512]
     ):
         super().__init__()
+        self.signal_channels = int(signal_channels)
+        self.ref_channels = int(ref_channels)
         
         # --- Stream 1: Signal Encoder ---
-        self.inc = DoubleConv(in_channels, features[0])
+        self.inc = DoubleConv(self.signal_channels, features[0])
         self.down1 = Down(features[0], features[1])
         self.down2 = Down(features[1], features[2])
         self.down3 = Down(features[2], features[3])
         
         # --- Stream 2: Reference Encoder ---
-        self.ref_encoder = EnvironmentEncoder(in_channels, features)
+        self.ref_encoder = EnvironmentEncoder(self.ref_channels, features)
         
         # --- Fusion ---
         self.fusion_conv = nn.Sequential(
@@ -144,9 +148,18 @@ class RefGuidedUNet(nn.Module):
         前向传播
         
         :param x_signal: 信号流输入 (B, 3, H, W)
-        :param x_ref: 参考流输入 (B, 3, H, W)
+        :param x_ref: 参考流输入 (B, 9, H, W)
         :return: 校正后的输出 (B, 3, H, W)
         """
+        if x_signal.shape[1] != self.signal_channels:
+            raise ValueError(
+                f"Signal channels mismatch: expected {self.signal_channels}, got {x_signal.shape[1]}"
+            )
+        if x_ref.shape[1] != self.ref_channels:
+            raise ValueError(
+                f"Reference channels mismatch: expected {self.ref_channels}, got {x_ref.shape[1]}"
+            )
+
         # 1. 信号流编码
         x1 = self.inc(x_signal)
         x2 = self.down1(x1)

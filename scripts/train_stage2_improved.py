@@ -14,6 +14,7 @@ Stage2 UNet 改进训练脚本
 import torch
 from torch.utils.data import DataLoader
 from pathlib import Path
+from typing import Optional
 import typer
 from rich.console import Console
 
@@ -31,6 +32,7 @@ logger = get_logger("scripts.train_stage2_improved")
 @app.command()
 def main(
     npz_path: Path = typer.Argument(..., help="训练数据npz文件路径"),
+    val_npz_path: Optional[Path] = typer.Option(None, "--val-npz", help="验证集NPZ（可选，提供后不再二次切分）"),
     output_dir: Path = typer.Option("runs/improved_training", "--output", "-o", help="训练输出目录"),
     epochs: int = typer.Option(100, "--epochs", "-e", help="训练轮数"),
     batch_size: int = typer.Option(8, "--batch-size", "-b", help="批次大小"),
@@ -68,6 +70,8 @@ def main(
     
     console.print("[bold green]Starting Improved Stage2 UNet Training[/bold green]")
     console.print(f"NPZ Path: {npz_path}")
+    if val_npz_path is not None:
+        console.print(f"Val NPZ: {val_npz_path}")
     console.print(f"Output Dir: {output_dir}")
     console.print(f"Device: {device}")
     
@@ -91,19 +95,45 @@ def main(
     # ==================== 加载数据 ====================
     console.print("[bold]Loading datasets...[/bold]")
     
-    train_dataset = MicrofluidicDataset(
-        npz_path, 
-        mode='train', 
-        split_ratio=0.9, 
-        augment=augment,  # 训练集增强
-        aug_intensity=aug_intensity
-    )
-    val_dataset = MicrofluidicDataset(
-        npz_path, 
-        mode='val', 
-        split_ratio=0.9,
-        augment=False  # 验证集不增强
-    )
+    if val_npz_path is None:
+        stem = npz_path.stem
+        if "train" in stem:
+            candidate = npz_path.with_name(npz_path.name.replace("train", "val", 1))
+            if candidate.exists():
+                val_npz_path = candidate
+                console.print(f"[cyan]Auto-detected val NPZ:[/cyan] {val_npz_path}")
+
+    if val_npz_path is not None:
+        if not val_npz_path.exists():
+            console.print(f"[bold red]Error: Val NPZ file not found: {val_npz_path}[/bold red]")
+            raise typer.Exit(code=1)
+        train_dataset = MicrofluidicDataset(
+            npz_path,
+            mode='train',
+            split_ratio=1.0,
+            augment=augment,
+            aug_intensity=aug_intensity
+        )
+        val_dataset = MicrofluidicDataset(
+            val_npz_path,
+            mode='val',
+            split_ratio=0.0,
+            augment=False
+        )
+    else:
+        train_dataset = MicrofluidicDataset(
+            npz_path, 
+            mode='train', 
+            split_ratio=0.9, 
+            augment=augment,  # 训练集增强
+            aug_intensity=aug_intensity
+        )
+        val_dataset = MicrofluidicDataset(
+            npz_path, 
+            mode='val', 
+            split_ratio=0.9,
+            augment=False  # 验证集不增强
+        )
     
     train_loader = DataLoader(
         train_dataset,
@@ -128,10 +158,12 @@ def main(
     console.print("[bold]Initializing model...[/bold]")
     
     model = RefGuidedUNet(
-        in_channels=3,
+        signal_channels=3,
+        ref_channels=9,
         out_channels=3,
         features=[64, 128, 256, 512]
     ).to(device_obj)
+    console.print("Model in_channels: signal=3, ref=9, total=12")
     
     # 统计参数量
     total_params = sum(p.numel() for p in model.parameters())

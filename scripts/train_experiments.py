@@ -69,20 +69,23 @@ def create_model(config: Dict[str, Any]) -> torch.nn.Module:
     model_type = model_config.get("model_type", "dual_stream")
     
     features = model_config.get("features", [64, 128, 256, 512])
-    in_channels = model_config.get("in_channels", 3)
+    in_channels = model_config.get("in_channels", 12)
+    signal_channels = model_config.get("signal_channels", 3)
+    reference_channels = model_config.get("reference_channels", 9)
     out_channels = model_config.get("out_channels", 3)
     
     if model_type == "dual_stream":
         logger.info("Creating RefGuidedUNet (dual-stream)")
         return RefGuidedUNet(
-            in_channels=in_channels,
+            signal_channels=signal_channels,
+            ref_channels=reference_channels,
             out_channels=out_channels,
             features=features
         )
     elif model_type == "single_stream":
         logger.info("Creating SingleStreamUNet (single-stream baseline)")
         return SingleStreamUNet(
-            in_channels=in_channels,
+            in_channels=signal_channels if in_channels != signal_channels else in_channels,
             out_channels=out_channels,
             features=features
         )
@@ -191,25 +194,39 @@ def main():
         logger.info("Please run data preparation first: python scripts/prepare_training_data.py")
         return 1
     
-    logger.info(f"Loading data from {data_path}")
-    dataset = MicrofluidicDataset(data_path)
-    
-    # 划分训练/验证集
-    val_split = training_config.get("val_split", 0.2)
-    val_size = int(len(dataset) * val_split)
-    train_size = len(dataset) - val_size
-    
-    train_dataset, val_dataset = random_split(
-        dataset,
-        [train_size, val_size],
-        generator=torch.Generator().manual_seed(42)
-    )
+    val_data_path = training_config.get("val_data_path")
+    if val_data_path:
+        val_path = Path(val_data_path)
+        if not val_path.exists():
+            logger.error(f"Validation data not found: {val_path}")
+            return 1
+        logger.info(f"Loading train data from {data_path}")
+        logger.info(f"Loading val data from {val_path}")
+        train_dataset = MicrofluidicDataset(data_path, mode='train', split_ratio=1.0)
+        val_dataset = MicrofluidicDataset(val_path, mode='val', split_ratio=0.0)
+        train_size, val_size = len(train_dataset), len(val_dataset)
+        vis_dataset = train_dataset
+    else:
+        logger.info(f"Loading data from {data_path}")
+        dataset = MicrofluidicDataset(data_path)
+        
+        # 划分训练/验证集
+        val_split = training_config.get("val_split", 0.2)
+        val_size = int(len(dataset) * val_split)
+        train_size = len(dataset) - val_size
+        
+        train_dataset, val_dataset = random_split(
+            dataset,
+            [train_size, val_size],
+            generator=torch.Generator().manual_seed(42)
+        )
+        vis_dataset = dataset
     
     batch_size = training_config.get("batch_size", 32)
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=4)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=4)
     
-    logger.info(f"Dataset: {len(dataset)} samples (train={train_size}, val={val_size})")
+    logger.info(f"Dataset split: train={train_size}, val={val_size}")
     
     # 创建模型
     model = create_model(config).to(device)
@@ -258,12 +275,12 @@ def main():
     
     for epoch in range(start_epoch, epochs):
         # 训练
-        train_loss, _, _ = train_one_epoch(
+        train_loss, _, _, _ = train_one_epoch(
             model, train_loader, criterion, optimizer, device, epoch
         )
         
         # 验证
-        val_loss, val_psnr = evaluate(model, val_loader, criterion, device)
+        val_loss, val_psnr, _, _ = evaluate(model, val_loader, criterion, device)
         
         # 更新学习率
         if scheduler:
@@ -300,7 +317,7 @@ def main():
         
         # 定期可视化
         if (epoch + 1) % 10 == 0 or epoch == epochs - 1:
-            visualize_results(model, dataset, device, epoch, vis_dir)
+            visualize_results(model, vis_dataset, device, epoch, vis_dir)
         
         # 定期保存 checkpoint
         if (epoch + 1) % 20 == 0:

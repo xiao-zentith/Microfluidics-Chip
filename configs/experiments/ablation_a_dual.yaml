@@ -9,7 +9,9 @@ description: "双流 UNet (RefGuidedUNet) - 包含 Reference Encoder"
 stage2:
   model:
     model_type: "dual_stream"  # 使用 RefGuidedUNet
-    in_channels: 3
+    in_channels: 12
+    signal_channels: 3
+    reference_channels: 9
     out_channels: 3
     features: [64, 128, 256, 512]
   
