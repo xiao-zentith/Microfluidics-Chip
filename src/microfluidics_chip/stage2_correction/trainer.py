@@ -17,9 +17,10 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 from tqdm import tqdm
 import random
-from typing import Dict, Tuple, Optional
+from typing import Any, Callable, Dict, Tuple, Optional
 from ..core.logger import get_logger
 from .roi_utils import roi_psnr_torch
+from .output_decode import decode_stage2_output
 
 logger = get_logger("stage2_correction.trainer")
 
@@ -28,8 +29,11 @@ LOSS_COMPONENT_KEYS = (
     "cos",
     "pseudoratio",
     "logratio",
+    "rgmean",
+    "delta",
     "ratio_valid_fraction",
     "logratio_valid_fraction",
+    "rgmean_valid_fraction",
 )
 
 
@@ -133,7 +137,8 @@ def train_one_epoch(
     criterion: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
-    epoch: int
+    epoch: int,
+    model_output_mode: str = "direct",
 ) -> Tuple[float, float, float, Dict[str, float]]:
     """
     训练一个 epoch
@@ -152,14 +157,31 @@ def train_one_epoch(
     
     loop = tqdm(loader, desc=f"Epoch {epoch} [Train]")
     
+    first_batch = True
     for signal, ref, gt in loop:
         signal, ref, gt = signal.to(device), ref.to(device), gt.to(device)
         
         optimizer.zero_grad()
-        output = model(signal, ref)
+        raw_output = model(signal, ref)
+        output, delta, decode_dbg = decode_stage2_output(
+            raw_out=raw_output,
+            signal_in=signal,
+            mode=str(model_output_mode),
+            check_sigmoid=True,
+            context=f"train/epoch_{int(epoch)}",
+        )
+        if first_batch:
+            logger.info(
+                "[train][epoch=%d] output_decode mode=%s raw[min,max]=[%.6f, %.6f]",
+                int(epoch),
+                str(model_output_mode),
+                float(decode_dbg["raw"]["min"]),
+                float(decode_dbg["raw"]["max"]),
+            )
+            first_batch = False
         
         # 计算损失（兼容 legacy/composite 输出）
-        loss_out = criterion(output, gt)
+        loss_out = criterion(output, gt, delta=delta)
         loss, comp = _parse_loss_output(loss_out, pred=output, target=gt)
         
         loss.backward()
@@ -173,6 +195,7 @@ def train_one_epoch(
             loss=f"{loss.item():.4f}",
             mse=f"{float(comp['mse'].item()):.4f}",
             ratio=f"{float(comp['pseudoratio'].item()):.4f}",
+            delta=f"{float(comp['delta'].item()):.4f}",
         )
     
     count = len(loader)
@@ -191,6 +214,7 @@ def evaluate(
     criterion: torch.nn.Module,
     device: torch.device,
     roi_radius: int = 20,
+    model_output_mode: str = "direct",
 ) -> Tuple[float, float, float, Dict[str, float]]:
     """
     验证模型
@@ -209,10 +233,26 @@ def evaluate(
     n_samples = 0
     
     with torch.no_grad():
+        first_batch = True
         for signal, ref, gt in loader:
             signal, ref, gt = signal.to(device), ref.to(device), gt.to(device)
-            output = model(signal, ref)
-            loss_out = criterion(output, gt)
+            raw_output = model(signal, ref)
+            output, delta, decode_dbg = decode_stage2_output(
+                raw_out=raw_output,
+                signal_in=signal,
+                mode=str(model_output_mode),
+                check_sigmoid=True,
+                context="eval",
+            )
+            if first_batch:
+                logger.info(
+                    "[eval] output_decode mode=%s raw[min,max]=[%.6f, %.6f]",
+                    str(model_output_mode),
+                    float(decode_dbg["raw"]["min"]),
+                    float(decode_dbg["raw"]["max"]),
+                )
+                first_batch = False
+            loss_out = criterion(output, gt, delta=delta)
             loss, comp = _parse_loss_output(loss_out, pred=output, target=gt)
             
             val_loss += loss.item()
@@ -248,7 +288,8 @@ def visualize_results(
     dataset,
     device: torch.device,
     epoch: int,
-    save_dir: Path
+    save_dir: Path,
+    model_output_mode: str = "direct",
 ):
     """
     结果可视化（论文级展示）
@@ -277,7 +318,21 @@ def visualize_results(
     ref_in = ref.unsqueeze(0).to(device)
     
     with torch.no_grad():
-        output = model(signal_in, ref_in)
+        raw_output = model(signal_in, ref_in)
+        output, _, decode_dbg = decode_stage2_output(
+            raw_out=raw_output,
+            signal_in=signal_in,
+            mode=str(model_output_mode),
+            check_sigmoid=True,
+            context=f"visualize/epoch_{int(epoch)}",
+        )
+    logger.info(
+        "[visualize][epoch=%d] output_decode mode=%s raw[min,max]=[%.6f, %.6f]",
+        int(epoch),
+        str(model_output_mode),
+        float(decode_dbg["raw"]["min"]),
+        float(decode_dbg["raw"]["max"]),
+    )
     
     # 辅助函数: Tensor -> Numpy Image (H, W, 3)
     def to_img(t: torch.Tensor) -> np.ndarray:
@@ -382,10 +437,13 @@ def plot_training_curves(history: dict, save_dir: Path):
     axes[1, 0].plot(epochs, history.get('train_cos_loss', []), 'r-', label='Cosine', linewidth=2)
     train_ratio = history.get('train_loss_pseudoratio', [])
     train_logratio = history.get('train_loss_logratio', [])
+    train_delta = history.get('train_loss_delta', [])
     if len(train_ratio) == n_epochs:
         axes[1, 0].plot(range(1, len(train_ratio) + 1), train_ratio, 'g-', label='PseudoRatio', linewidth=1.5)
     if len(train_logratio) == n_epochs:
         axes[1, 0].plot(range(1, len(train_logratio) + 1), train_logratio, 'm-', label='LogRatio', linewidth=1.5)
+    if len(train_delta) == n_epochs:
+        axes[1, 0].plot(range(1, len(train_delta) + 1), train_delta, 'c-', label='Delta', linewidth=1.5)
     axes[1, 0].set_xlabel('Epoch', fontsize=12)
     axes[1, 0].set_ylabel('Loss', fontsize=12)
     axes[1, 0].set_title('Training Loss Components', fontsize=14, fontweight='bold')
@@ -424,7 +482,14 @@ def train_model(
     epochs: int = 100,
     lr: float = 1e-4,
     save_dir: Path = Path("runs/stage2_training"),
-    visualize_every: int = 5
+    visualize_every: int = 5,
+    on_epoch_end: Optional[Callable[[Dict[str, Any]], None]] = None,
+    on_train_end: Optional[Callable[[Dict[str, Any]], None]] = None,
+    early_stop: bool = True,
+    early_stop_patience: int = 30,
+    early_stop_min_delta: float = 0.01,
+    early_stop_min_epochs: int = 40,
+    model_output_mode: str = "direct",
 ) -> dict:
     """
     完整训练流程
@@ -455,15 +520,21 @@ def train_model(
         'train_cos_loss': [],
         'train_loss_pseudoratio': [],
         'train_loss_logratio': [],
+        'train_loss_rgmean': [],
+        'train_loss_delta': [],
         'train_ratio_valid_fraction': [],
         'train_logratio_valid_fraction': [],
+        'train_rgmean_valid_fraction': [],
         'val_loss': [],
         'val_loss_mse': [],
         'val_loss_cos': [],
         'val_loss_pseudoratio': [],
         'val_loss_logratio': [],
+        'val_loss_rgmean': [],
+        'val_loss_delta': [],
         'val_ratio_valid_fraction': [],
         'val_logratio_valid_fraction': [],
+        'val_rgmean_valid_fraction': [],
         'val_psnr': [],  # backward-compatible alias (full PSNR)
         'val_psnr_full': [],
         'val_psnr_roi': [],
@@ -479,120 +550,218 @@ def train_model(
     best_roi_psnr = 0.0
     best_psnr_full_at_best = 0.0
     best_epoch = 0
+    no_improve_epochs = 0
+    early_stop_triggered = False
     
     logger.info(f"Starting training for {epochs} epochs")
     logger.info(f"Saving to: {save_dir}")
     
-    for epoch in range(1, epochs + 1):
-        # Train
-        t_loss, t_pix, t_cos, t_comp = train_one_epoch(
-            model, train_loader, criterion, optimizer, device, epoch
-        )
-        
-        # Validation
-        v_loss, v_psnr_full, v_psnr_roi, v_comp = evaluate(
-            model=model,
-            loader=val_loader,
-            criterion=criterion,
-            device=device,
-            roi_radius=int(getattr(criterion, "roi_radius", 20)),
-        )
-        
-        # 记录历史
-        history['train_loss'].append(t_loss)
-        history['train_pixel_loss'].append(t_pix)
-        history['train_cos_loss'].append(t_cos)
-        history['train_loss_pseudoratio'].append(float(t_comp['pseudoratio']))
-        history['train_loss_logratio'].append(float(t_comp['logratio']))
-        history['train_ratio_valid_fraction'].append(float(t_comp['ratio_valid_fraction']))
-        history['train_logratio_valid_fraction'].append(float(t_comp['logratio_valid_fraction']))
-        history['val_loss'].append(v_loss)
-        history['val_loss_mse'].append(float(v_comp['mse']))
-        history['val_loss_cos'].append(float(v_comp['cos']))
-        history['val_loss_pseudoratio'].append(float(v_comp['pseudoratio']))
-        history['val_loss_logratio'].append(float(v_comp['logratio']))
-        history['val_ratio_valid_fraction'].append(float(v_comp['ratio_valid_fraction']))
-        history['val_logratio_valid_fraction'].append(float(v_comp['logratio_valid_fraction']))
-        history['val_psnr'].append(v_psnr_full)
-        history['val_psnr_full'].append(v_psnr_full)
-        history['val_psnr_roi'].append(v_psnr_roi)
-        history['learning_rate'].append(optimizer.param_groups[0]['lr'])
+    final_epoch = 0
+    stop_epoch = 0
+    stop_reason = "normal"
+    pending_error: Optional[BaseException] = None
+    final_model_path = save_dir / "final_model.pth"
 
-        # Save Best (ROI-PSNR priority)
-        if v_psnr_roi > best_roi_psnr:
-            best_roi_psnr = v_psnr_roi
-            best_psnr_full_at_best = v_psnr_full
-            best_epoch = epoch
-            model_path = save_dir / "best_model.pth"
-            torch.save(model.state_dict(), model_path)
+    try:
+        for epoch in range(1, epochs + 1):
+            # Train
+            t_loss, t_pix, t_cos, t_comp = train_one_epoch(
+                model, train_loader, criterion, optimizer, device, epoch, model_output_mode=str(model_output_mode)
+            )
+
+            # Validation
+            v_loss, v_psnr_full, v_psnr_roi, v_comp = evaluate(
+                model=model,
+                loader=val_loader,
+                criterion=criterion,
+                device=device,
+                roi_radius=int(getattr(criterion, "roi_radius", 20)),
+                model_output_mode=str(model_output_mode),
+            )
+
+            # 记录历史
+            history['train_loss'].append(t_loss)
+            history['train_pixel_loss'].append(t_pix)
+            history['train_cos_loss'].append(t_cos)
+            history['train_loss_pseudoratio'].append(float(t_comp['pseudoratio']))
+            history['train_loss_logratio'].append(float(t_comp['logratio']))
+            history['train_loss_rgmean'].append(float(t_comp['rgmean']))
+            history['train_loss_delta'].append(float(t_comp['delta']))
+            history['train_ratio_valid_fraction'].append(float(t_comp['ratio_valid_fraction']))
+            history['train_logratio_valid_fraction'].append(float(t_comp['logratio_valid_fraction']))
+            history['train_rgmean_valid_fraction'].append(float(t_comp['rgmean_valid_fraction']))
+            history['val_loss'].append(v_loss)
+            history['val_loss_mse'].append(float(v_comp['mse']))
+            history['val_loss_cos'].append(float(v_comp['cos']))
+            history['val_loss_pseudoratio'].append(float(v_comp['pseudoratio']))
+            history['val_loss_logratio'].append(float(v_comp['logratio']))
+            history['val_loss_rgmean'].append(float(v_comp['rgmean']))
+            history['val_loss_delta'].append(float(v_comp['delta']))
+            history['val_ratio_valid_fraction'].append(float(v_comp['ratio_valid_fraction']))
+            history['val_logratio_valid_fraction'].append(float(v_comp['logratio_valid_fraction']))
+            history['val_rgmean_valid_fraction'].append(float(v_comp['rgmean_valid_fraction']))
+            history['val_psnr'].append(v_psnr_full)
+            history['val_psnr_full'].append(v_psnr_full)
+            history['val_psnr_roi'].append(v_psnr_roi)
+            history['learning_rate'].append(optimizer.param_groups[0]['lr'])
+
+            # Save Best (ROI-PSNR priority)
+            improved = bool(v_psnr_roi > (best_roi_psnr + float(early_stop_min_delta)))
+            if improved:
+                best_roi_psnr = v_psnr_roi
+                best_psnr_full_at_best = v_psnr_full
+                best_epoch = epoch
+                no_improve_epochs = 0
+                model_path = save_dir / "best_model.pth"
+                torch.save(model.state_dict(), model_path)
+                torch.save(model.state_dict(), save_dir / "best.pth")
+                logger.info(
+                    "*** Best Model Saved (ROI-PSNR: %.2f dB, Full-PSNR: %.2f dB) ***",
+                    best_roi_psnr,
+                    best_psnr_full_at_best,
+                )
+            else:
+                no_improve_epochs += 1
+
+            # Visualize
+            if epoch % visualize_every == 0:
+                visualize_results(
+                    model, val_loader.dataset, device, epoch, save_dir, model_output_mode=str(model_output_mode)
+                )
+
+            # Update LR (monitor ROI-PSNR) and log scheduler explainability info.
+            scheduler_metric = float(v_psnr_roi)
+            lr_before = float(optimizer.param_groups[0]['lr'])
+            scheduler.step(scheduler_metric)
+            lr_after = float(optimizer.param_groups[0]['lr'])
+            lr_changed = bool(abs(lr_after - lr_before) > 1e-15)
+            bad_epochs = int(getattr(scheduler, "num_bad_epochs", -1))
+            patience = int(getattr(scheduler, "patience", -1))
+            history['scheduler_metric'].append(scheduler_metric)
+            history['scheduler_bad_epochs'].append(bad_epochs)
+            history['scheduler_patience'].append(patience)
+            history['lr_before_step'].append(lr_before)
+            history['lr_after_step'].append(lr_after)
+            history['lr_changed'].append(int(lr_changed))
+
+            # Log
             logger.info(
-                "*** Best Model Saved (ROI-PSNR: %.2f dB, Full-PSNR: %.2f dB) ***",
+                "Epoch %d/%d - Train Loss: %.4f | Train comp[mse/cos/ratio/logratio]=%.4f/%.4f/%.4f/%.4f | "
+                "Train comp[rgmean/delta]=%.4f/%.4f | Train valid[r/l/rgm]=%.3f/%.3f/%.3f | "
+                "Val Loss: %.4f | Val comp[mse/cos/ratio/logratio]=%.4f/%.4f/%.4f/%.4f | "
+                "Val comp[rgmean/delta]=%.4f/%.4f | Val valid[r/l/rgm]=%.3f/%.3f/%.3f | "
+                "Val PSNR(full): %.2f dB | Val PSNR(ROI): %.2f dB | "
+                "Scheduler metric: %.2f | Scheduler bad_epochs/patience: %d/%d | "
+                "Best ROI-PSNR so far: %.2f dB | LR before/after: %.2e -> %.2e | LR changed: %s",
+                epoch,
+                epochs,
+                t_loss,
+                float(t_comp["mse"]),
+                float(t_comp["cos"]),
+                float(t_comp["pseudoratio"]),
+                float(t_comp["logratio"]),
+                float(t_comp["rgmean"]),
+                float(t_comp["delta"]),
+                float(t_comp["ratio_valid_fraction"]),
+                float(t_comp["logratio_valid_fraction"]),
+                float(t_comp["rgmean_valid_fraction"]),
+                v_loss,
+                float(v_comp["mse"]),
+                float(v_comp["cos"]),
+                float(v_comp["pseudoratio"]),
+                float(v_comp["logratio"]),
+                float(v_comp["rgmean"]),
+                float(v_comp["delta"]),
+                float(v_comp["ratio_valid_fraction"]),
+                float(v_comp["logratio_valid_fraction"]),
+                float(v_comp["rgmean_valid_fraction"]),
+                v_psnr_full,
+                v_psnr_roi,
+                scheduler_metric,
+                bad_epochs,
+                patience,
                 best_roi_psnr,
-                best_psnr_full_at_best,
+                lr_before,
+                lr_after,
+                "yes" if lr_changed else "no",
             )
-        
-        # Visualize
-        if epoch % visualize_every == 0:
-            visualize_results(
-                model, val_loader.dataset, device, epoch, save_dir
-            )
-        
-        # Update LR (monitor ROI-PSNR) and log scheduler explainability info.
-        scheduler_metric = float(v_psnr_roi)
-        lr_before = float(optimizer.param_groups[0]['lr'])
-        scheduler.step(scheduler_metric)
-        lr_after = float(optimizer.param_groups[0]['lr'])
-        lr_changed = bool(abs(lr_after - lr_before) > 1e-15)
-        bad_epochs = int(getattr(scheduler, "num_bad_epochs", -1))
-        patience = int(getattr(scheduler, "patience", -1))
-        history['scheduler_metric'].append(scheduler_metric)
-        history['scheduler_bad_epochs'].append(bad_epochs)
-        history['scheduler_patience'].append(patience)
-        history['lr_before_step'].append(lr_before)
-        history['lr_after_step'].append(lr_after)
-        history['lr_changed'].append(int(lr_changed))
 
-        # Log
-        logger.info(
-            "Epoch %d/%d - Train Loss: %.4f | Train comp[mse/cos/ratio/logratio]=%.4f/%.4f/%.4f/%.4f | "
-            "Train valid[r/l]=%.3f/%.3f | "
-            "Val Loss: %.4f | Val comp[mse/cos/ratio/logratio]=%.4f/%.4f/%.4f/%.4f | "
-            "Val valid[r/l]=%.3f/%.3f | "
-            "Val PSNR(full): %.2f dB | Val PSNR(ROI): %.2f dB | "
-            "Scheduler metric: %.2f | Scheduler bad_epochs/patience: %d/%d | "
-            "Best ROI-PSNR so far: %.2f dB | LR before/after: %.2e -> %.2e | LR changed: %s",
-            epoch,
-            epochs,
-            t_loss,
-            float(t_comp["mse"]),
-            float(t_comp["cos"]),
-            float(t_comp["pseudoratio"]),
-            float(t_comp["logratio"]),
-            float(t_comp["ratio_valid_fraction"]),
-            float(t_comp["logratio_valid_fraction"]),
-            v_loss,
-            float(v_comp["mse"]),
-            float(v_comp["cos"]),
-            float(v_comp["pseudoratio"]),
-            float(v_comp["logratio"]),
-            float(v_comp["ratio_valid_fraction"]),
-            float(v_comp["logratio_valid_fraction"]),
-            v_psnr_full,
-            v_psnr_roi,
-            scheduler_metric,
-            bad_epochs,
-            patience,
-            best_roi_psnr,
-            lr_before,
-            lr_after,
-            "yes" if lr_changed else "no",
-        )
-    
+            final_epoch = int(epoch)
+            stop_epoch = int(epoch)
+            if on_epoch_end is not None:
+                on_epoch_end(
+                    {
+                        "epoch": int(epoch),
+                        "epochs": int(epochs),
+                        "model": model,
+                        "optimizer": optimizer,
+                        "scheduler": scheduler,
+                        "device": str(device),
+                        "save_dir": str(save_dir),
+                        "history_snapshot": history,
+                        "val_psnr_full": float(v_psnr_full),
+                        "val_psnr_roi": float(v_psnr_roi),
+                        "best_epoch": int(best_epoch),
+                        "best_psnr_roi": float(best_roi_psnr),
+                        "best_ckpt_path": str((save_dir / "best_model.pth").resolve()) if (save_dir / "best_model.pth").exists() else None,
+                    }
+                )
+
+            # Early stopping on ROI-PSNR plateau
+            if (
+                bool(early_stop)
+                and int(epoch) >= int(max(1, early_stop_min_epochs))
+                and int(no_improve_epochs) >= int(max(1, early_stop_patience))
+            ):
+                early_stop_triggered = True
+                stop_reason = "early_stop"
+                stop_epoch = int(epoch)
+                final_epoch = int(epoch)
+                torch.save(model.state_dict(), final_model_path)
+                logger.info(
+                    "Early stop triggered at epoch %d (no_improve=%d, patience=%d, min_delta=%.6f).",
+                    int(epoch),
+                    int(no_improve_epochs),
+                    int(early_stop_patience),
+                    float(early_stop_min_delta),
+                )
+                break
+    except KeyboardInterrupt:
+        stop_reason = "keyboard_interrupt"
+        logger.warning("Training interrupted by keyboard interrupt.")
+    except Exception as exc:
+        stop_reason = "exception"
+        pending_error = exc
+        logger.exception("Training aborted by exception: %s", exc)
+    finally:
+        if final_epoch > 0 and not final_model_path.exists():
+            torch.save(model.state_dict(), final_model_path)
+        if on_train_end is not None:
+            on_train_end(
+                {
+                    "epoch_final": int(final_epoch),
+                    "epoch_best": int(best_epoch),
+                    "best_ckpt_path": str((save_dir / "best_model.pth").resolve()) if (save_dir / "best_model.pth").exists() else None,
+                    "history_snapshot": history,
+                    "stop_reason": str(stop_reason),
+                    "stop_epoch": int(stop_epoch),
+                    "early_stop_triggered": bool(early_stop_triggered),
+                    "model": model,
+                    "optimizer": optimizer,
+                    "scheduler": scheduler,
+                    "device": str(device),
+                    "save_dir": str(save_dir),
+                }
+            )
+
     # 训练结束后绘制曲线
     logger.info("=" * 60)
     logger.info("Training complete! Generating training curves...")
-    plot_training_curves(history, save_dir)
-    
+    if len(history.get("train_loss", [])) > 0:
+        plot_training_curves(history, save_dir)
+    else:
+        logger.warning("No history entries. Skip plotting training curves.")
+
     logger.info(
         "Best ROI-PSNR: %.2f dB (Full-PSNR@best=%.2f dB) at epoch %d",
         best_roi_psnr,
@@ -601,12 +770,18 @@ def train_model(
     )
     logger.info(f"All results saved to: {save_dir}")
     logger.info("=" * 60)
-    
+
+    if pending_error is not None:
+        raise pending_error
+
     return {
         'best_psnr': best_roi_psnr,  # backward-compatible key
         'best_psnr_roi': best_roi_psnr,
         'best_psnr_full_at_best': best_psnr_full_at_best,
         'best_epoch': best_epoch,
-        'final_epoch': epochs,
+        'final_epoch': int(final_epoch),
+        'stop_epoch': int(stop_epoch),
+        'stop_reason': str(stop_reason),
+        'early_stop_triggered': bool(early_stop_triggered),
         'history': history
     }

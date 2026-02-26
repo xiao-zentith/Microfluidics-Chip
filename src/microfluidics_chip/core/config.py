@@ -167,6 +167,10 @@ class Stage2Config(BaseModel):
     model: UNetModelConfig
     loss: ROILossConfig
     weights_path: Optional[str] = Field(default=None, description="UNet权重文件路径")
+    model_output_mode: str = Field(
+        default="direct",
+        description="模型输出解释模式：direct（直接输出）| residual（输出增量）",
+    )
 
     # Reference policy
     reference_policy: str = Field(

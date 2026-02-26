@@ -24,6 +24,7 @@ from .reference_selection import (
     resolve_centers_and_blank,
     select_reference_indices_geometry,
 )
+from .output_decode import decode_stage2_output
 
 logger = get_logger("stage2_correction.inference")
 
@@ -293,13 +294,27 @@ def infer_stage2(
     logger.info(f"[{chip_id}] Correcting {len(chamber_slices)} slices...")
     
     with torch.no_grad():
+        first_decode_stats: Optional[Dict[str, Any]] = None
         for i, slice_img in enumerate(chamber_slices):
             # 转换为 tensor
             signal_tensor = torch.from_numpy(slice_img).permute(2, 0, 1).float() / 255.0
             signal_tensor = signal_tensor.unsqueeze(0).to(device)  # (1, 3, H, W)
             
             # 推理
-            output = model(signal_tensor, ref_tensor)  # (1, 3, H, W)
+            raw_output = model(signal_tensor, ref_tensor)  # (1, 3, H, W)
+            output, _, decode_dbg = decode_stage2_output(
+                raw_out=raw_output,
+                signal_in=signal_tensor,
+                mode=str(getattr(config, "model_output_mode", "direct")),
+                check_sigmoid=True,
+                context=f"stage2_infer/{chip_id}",
+            )
+            if first_decode_stats is None:
+                first_decode_stats = decode_dbg
+                logger.info(
+                    f"[{chip_id}] output_decode mode={getattr(config, 'model_output_mode', 'direct')} "
+                    f"raw[min,max]=[{float(decode_dbg['raw']['min']):.6f}, {float(decode_dbg['raw']['max']):.6f}]"
+                )
             
             # 转换回 uint8 (H, W, 3)
             output_np = output.squeeze(0).cpu().permute(1, 2, 0).numpy()
@@ -332,6 +347,8 @@ def infer_stage2(
             "c_used": selection.get("chip_center_px", gate_info.get("chip_center_px")),
             "perp_thr_used": float(selection.get("perp_thr_px", float("nan"))),
             "slice_order": stage1_metadata.get("slice_order", "unknown"),
+            "model_output_mode": str(getattr(config, "model_output_mode", "direct")),
+            "output_decode_debug_first_slice": first_decode_stats,
             "skipped": False,
         },
         metrics={

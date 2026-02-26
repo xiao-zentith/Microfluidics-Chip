@@ -211,15 +211,20 @@ def stage2_batch_command(
 def train_stage2_command(
     ctx: typer.Context,
     npz_path: Path = typer.Argument(..., help="Training NPZ path"),
+    val_npz_path: Optional[Path] = typer.Option(None, "--val-npz", help="Validation NPZ path"),
     output_dir: Path = typer.Option("data/experiments/stage2_training", "--output", "-o", help="Output dir"),
     epochs: int = typer.Option(300, "--epochs", "-e", help="Epochs"),
     batch_size: int = typer.Option(32, "--batch-size", "-b", help="Batch size"),
     lr: float = typer.Option(1e-4, "--lr", help="Learning rate"),
     device: str = typer.Option("cuda", "--device", help="cuda/cpu"),
+    roi_radius: int = typer.Option(20, "--roi-radius", help="ROI radius"),
+    edge_weight: float = typer.Option(0.3, "--edge-weight", help="ROI edge weight"),
     loss_preset: str = typer.Option("baseline", "--loss-preset", help="Loss preset"),
     lambda_cos: float = typer.Option(0.2, "--lambda-cos", help="Cosine loss weight"),
     lambda_ratio: Optional[float] = typer.Option(None, "--lambda-ratio", help="Pseudo-ratio loss weight"),
     lambda_logratio: Optional[float] = typer.Option(None, "--lambda-logratio", help="Log-ratio loss weight"),
+    lambda_delta: float = typer.Option(0.0, "--lambda-delta", help="Residual delta regularization weight"),
+    model_output_mode: str = typer.Option("direct", "--model-output-mode", help="Model output mode: direct|residual"),
     ratio_eps: float = typer.Option(1e-4, "--ratio-eps", help="Ratio epsilon"),
     ratio_weight_mode: str = typer.Option("none", "--ratio-weight-mode", help="Ratio weight mode"),
     ratio_gamma: float = typer.Option(1.0, "--ratio-gamma", help="Ratio gamma"),
@@ -227,6 +232,59 @@ def train_stage2_command(
     use_roi_mask: bool = typer.Option(True, "--use-roi-mask/--no-use-roi-mask", help="Enable ROI mask in loss"),
     augment: bool = typer.Option(False, "--augment/--no-augment", help="Enable online geometric augmentation for train split"),
     rotate90: bool = typer.Option(True, "--rotate90/--no-rotate90", help="Enable 90deg rotation when augment is ON"),
+    gate_before_train: bool = typer.Option(True, "--gate-before-train/--no-gate-before-train", help="Run dataset gate before training"),
+    allow_train_val_chip_overlap: bool = typer.Option(
+        False,
+        "--allow-train-val-chip-overlap/--no-allow-train-val-chip-overlap",
+        help="Allow train/val chip overlap (for controlled leaky experiments).",
+    ),
+    num_workers: int = typer.Option(4, "--workers", "-w", help="Data loader workers"),
+    visualize_every: int = typer.Option(5, "--visualize-every", help="Visualization interval"),
+    early_stop: bool = typer.Option(True, "--early-stop/--no-early-stop", help="Enable early stopping"),
+    early_stop_patience: int = typer.Option(30, "--early-stop-patience", help="Early-stop patience"),
+    early_stop_min_delta: float = typer.Option(0.01, "--early-stop-min-delta", help="Early-stop min delta"),
+    early_stop_min_epochs: int = typer.Option(40, "--early-stop-min-epochs", help="Early-stop minimum epochs"),
+    audit_epochs: str = typer.Option("", "--audit-epochs", help="Audit epochs, e.g. 1,3,5"),
+    audit_every: int = typer.Option(0, "--audit-every", help="Audit every N epochs"),
+    audit_modes: Optional[str] = typer.Option(None, "--audit-modes", help="Audit modes CSV"),
+    audit_label_shuffle_mode: str = typer.Option(
+        "cross_gtindex_farthest",
+        "--audit-label-shuffle-mode",
+        help="Audit label shuffle mode",
+    ),
+    audit_label_pool_npz: Optional[Path] = typer.Option(None, "--audit-label-pool-npz", help="Label cross-chip pool NPZ"),
+    audit_label_pool_dir: Optional[Path] = typer.Option(None, "--audit-label-pool-dir", help="Label cross-chip pool dir"),
+    audit_label_pool_allow_same_chip: bool = typer.Option(
+        False,
+        "--audit-label-pool-allow-same-chip/--no-audit-label-pool-allow-same-chip",
+        help="Allow same-chip candidates in label pool",
+    ),
+    audit_label_pool_sample: str = typer.Option("farthest", "--audit-label-pool-sample", help="Label pool sample strategy"),
+    audit_label_pool_topk: int = typer.Option(8, "--audit-label-pool-topk", help="Top-k for topk_farthest"),
+    audit_label_pool_max_candidates: int = typer.Option(0, "--audit-label-pool-max-candidates", help="Max pool candidates per sample (0=unlimited)"),
+    audit_exact_match_eps: float = typer.Option(1e-12, "--audit-exact-match-eps", help="Label exact-match epsilon"),
+    audit_ref_scales: str = typer.Option("0,0.2,0.5,1.0", "--audit-ref-scales", help="Ref scale sweep CSV"),
+    audit_max_batches: int = typer.Option(0, "--audit-max-batches", help="Max eval batches per audit (0=all)"),
+    audit_device: str = typer.Option("same", "--audit-device", help="same|cpu|cuda"),
+    audit_hard_fail: bool = typer.Option(False, "--audit-hard-fail/--no-audit-hard-fail", help="Hard-fail on audit flags"),
+    audit_strict_modes: bool = typer.Option(False, "--audit-strict-modes/--no-audit-strict-modes", help="Strict mode availability"),
+    audit_ref_pool_npz: Optional[Path] = typer.Option(None, "--audit-ref-pool-npz", help="Cross-chip ref pool NPZ"),
+    audit_ref_pool_dir: Optional[Path] = typer.Option(None, "--audit-ref-pool-dir", help="Cross-chip ref pool dir"),
+    audit_on_train_end: bool = typer.Option(True, "--audit-on-train-end/--no-audit-on-train-end", help="Audit on train end"),
+    audit_on_best: bool = typer.Option(True, "--audit-on-best/--no-audit-on-best", help="Audit on best checkpoint"),
+    audit_debug_repro: bool = typer.Option(False, "--audit-debug-repro/--no-audit-debug-repro", help="Run debug repro eval pair"),
+    audit_repro_delta_thr_db: float = typer.Option(2.0, "--audit-repro-delta-thr-db", help="Auto debug repro delta threshold"),
+    audit_ref_flag_warmup_epochs: int = typer.Option(5, "--audit-ref-flag-warmup-epochs", help="Warmup epochs for ref warning->red"),
+    audit_psnr_gate_db: float = typer.Option(19.0, "--audit-psnr-gate-db", help="PSNR gate for label-shuffle red-flag"),
+    sentinel_k: int = typer.Option(16, "--sentinel-k", help="Sentinel sample count"),
+    sentinel_seed: int = typer.Option(123, "--sentinel-seed", help="Sentinel seed"),
+    sentinel_ids_file: Optional[Path] = typer.Option(None, "--sentinel-ids-file", help="Sentinel ids file"),
+    audit_ref0_max_drop_db: float = typer.Option(3.0, "--audit-ref0-max-drop-db", help="Ref0 max drop threshold"),
+    audit_label_shuffle_min_drop_db_farthest: float = typer.Option(3.0, "--audit-label-shuffle-min-drop-db-farthest", help="Farthest label-shuffle min drop"),
+    audit_label_shuffle_min_drop_db_pool: float = typer.Option(3.0, "--audit-label-shuffle-min-drop-db-pool", help="Pool label-shuffle min drop"),
+    audit_pool_as_warn: bool = typer.Option(True, "--audit-pool-as-warn/--no-audit-pool-as-warn", help="Pool drop below threshold as warn (default)"),
+    audit_label_shuffle_min_drop_db: Optional[float] = typer.Option(None, "--audit-label-shuffle-min-drop-db", help="(legacy) apply to both farthest/pool"),
+    audit_signal_zero_min_drop_db: float = typer.Option(3.0, "--audit-signal-zero-min-drop-db", help="Signal-zero min drop"),
     seed: int = typer.Option(42, "--seed", help="Random seed"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose log"),
 ):
@@ -251,6 +309,10 @@ def train_stage2_command(
         str(float(lr)),
         "--device",
         str(device),
+        "--roi-radius",
+        str(int(roi_radius)),
+        "--edge-weight",
+        str(float(edge_weight)),
         "--loss-preset",
         str(loss_preset),
         "--ratio-eps",
@@ -263,16 +325,96 @@ def train_stage2_command(
         str(float(ratio_valid_min_g)),
         "--seed",
         str(int(seed)),
+        "--workers",
+        str(int(num_workers)),
+        "--visualize-every",
+        str(int(visualize_every)),
     ]
+    cmd.append("--early-stop" if early_stop else "--no-early-stop")
+    if ctx.get_parameter_source("early_stop_patience") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--early-stop-patience", str(int(early_stop_patience))])
+    if ctx.get_parameter_source("early_stop_min_delta") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--early-stop-min-delta", str(float(early_stop_min_delta))])
+    if ctx.get_parameter_source("early_stop_min_epochs") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--early-stop-min-epochs", str(int(early_stop_min_epochs))])
+    if val_npz_path is not None:
+        cmd.extend(["--val-npz", str(val_npz_path)])
     if ctx.get_parameter_source("lambda_cos") == ParameterSource.COMMANDLINE:
         cmd.extend(["--lambda-cos", str(float(lambda_cos))])
     if lambda_ratio is not None:
         cmd.extend(["--lambda-ratio", str(float(lambda_ratio))])
     if lambda_logratio is not None:
         cmd.extend(["--lambda-logratio", str(float(lambda_logratio))])
+    if ctx.get_parameter_source("lambda_delta") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--lambda-delta", str(float(lambda_delta))])
+    if ctx.get_parameter_source("model_output_mode") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--model-output-mode", str(model_output_mode)])
+    cmd.append("--gate-before-train" if gate_before_train else "--no-gate-before-train")
+    cmd.append("--allow-train-val-chip-overlap" if allow_train_val_chip_overlap else "--no-allow-train-val-chip-overlap")
     cmd.append("--use-roi-mask" if use_roi_mask else "--no-use-roi-mask")
     cmd.append("--augment" if augment else "--no-augment")
     cmd.append("--rotate90" if rotate90 else "--no-rotate90")
+    if str(audit_epochs).strip():
+        cmd.extend(["--audit-epochs", str(audit_epochs)])
+    if int(audit_every) > 0:
+        cmd.extend(["--audit-every", str(int(audit_every))])
+    if ctx.get_parameter_source("audit_modes") == ParameterSource.COMMANDLINE and audit_modes is not None:
+        cmd.extend(["--audit-modes", str(audit_modes)])
+    if ctx.get_parameter_source("audit_label_shuffle_mode") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-label-shuffle-mode", str(audit_label_shuffle_mode)])
+    if audit_label_pool_npz is not None:
+        cmd.extend(["--audit-label-pool-npz", str(audit_label_pool_npz)])
+    if audit_label_pool_dir is not None:
+        cmd.extend(["--audit-label-pool-dir", str(audit_label_pool_dir)])
+    if ctx.get_parameter_source("audit_label_pool_sample") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-label-pool-sample", str(audit_label_pool_sample)])
+    if ctx.get_parameter_source("audit_label_pool_topk") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-label-pool-topk", str(int(audit_label_pool_topk))])
+    if ctx.get_parameter_source("audit_label_pool_max_candidates") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-label-pool-max-candidates", str(int(audit_label_pool_max_candidates))])
+    cmd.append(
+        "--audit-label-pool-allow-same-chip"
+        if audit_label_pool_allow_same_chip
+        else "--no-audit-label-pool-allow-same-chip"
+    )
+    if ctx.get_parameter_source("audit_exact_match_eps") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-exact-match-eps", str(float(audit_exact_match_eps))])
+    if ctx.get_parameter_source("audit_ref_scales") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-ref-scales", str(audit_ref_scales)])
+    if int(audit_max_batches) != 0:
+        cmd.extend(["--audit-max-batches", str(int(audit_max_batches))])
+    if ctx.get_parameter_source("audit_device") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-device", str(audit_device)])
+    cmd.append("--audit-hard-fail" if audit_hard_fail else "--no-audit-hard-fail")
+    cmd.append("--audit-strict-modes" if audit_strict_modes else "--no-audit-strict-modes")
+    if audit_ref_pool_npz is not None:
+        cmd.extend(["--audit-ref-pool-npz", str(audit_ref_pool_npz)])
+    if audit_ref_pool_dir is not None:
+        cmd.extend(["--audit-ref-pool-dir", str(audit_ref_pool_dir)])
+    cmd.append("--audit-on-train-end" if audit_on_train_end else "--no-audit-on-train-end")
+    cmd.append("--audit-on-best" if audit_on_best else "--no-audit-on-best")
+    cmd.append("--audit-debug-repro" if audit_debug_repro else "--no-audit-debug-repro")
+    if ctx.get_parameter_source("audit_repro_delta_thr_db") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-repro-delta-thr-db", str(float(audit_repro_delta_thr_db))])
+    if ctx.get_parameter_source("audit_ref_flag_warmup_epochs") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-ref-flag-warmup-epochs", str(int(audit_ref_flag_warmup_epochs))])
+    if ctx.get_parameter_source("audit_psnr_gate_db") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-psnr-gate-db", str(float(audit_psnr_gate_db))])
+    cmd.extend(["--sentinel-k", str(int(sentinel_k))])
+    cmd.extend(["--sentinel-seed", str(int(sentinel_seed))])
+    if sentinel_ids_file is not None:
+        cmd.extend(["--sentinel-ids-file", str(sentinel_ids_file)])
+    if ctx.get_parameter_source("audit_ref0_max_drop_db") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-ref0-max-drop-db", str(float(audit_ref0_max_drop_db))])
+    if ctx.get_parameter_source("audit_label_shuffle_min_drop_db_farthest") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-label-shuffle-min-drop-db-farthest", str(float(audit_label_shuffle_min_drop_db_farthest))])
+    if ctx.get_parameter_source("audit_label_shuffle_min_drop_db_pool") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-label-shuffle-min-drop-db-pool", str(float(audit_label_shuffle_min_drop_db_pool))])
+    cmd.append("--audit-pool-as-warn" if audit_pool_as_warn else "--no-audit-pool-as-warn")
+    if ctx.get_parameter_source("audit_label_shuffle_min_drop_db") == ParameterSource.COMMANDLINE and audit_label_shuffle_min_drop_db is not None:
+        cmd.extend(["--audit-label-shuffle-min-drop-db", str(float(audit_label_shuffle_min_drop_db))])
+    if ctx.get_parameter_source("audit_signal_zero_min_drop_db") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--audit-signal-zero-min-drop-db", str(float(audit_signal_zero_min_drop_db))])
     if verbose:
         cmd.append("--verbose")
 
