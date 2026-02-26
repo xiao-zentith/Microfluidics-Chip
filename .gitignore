@@ -20,6 +20,10 @@
 *.npz
 *.npy
 
+*.csv
+*.json
+*.jsonl
+
 # 忽略 txt文件
 *.txt
 
