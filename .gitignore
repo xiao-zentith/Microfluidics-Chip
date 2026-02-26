@@ -44,6 +44,7 @@ weights/
 
 # Training and inference outputs
 outputs/
+runs/
 
 # Data directories (unified)
 data/
