@@ -1,0 +1,98 @@
+paths:
+  train_sources:
+    train_mix: runs/rebuild_stage2_loco_v1/folds/val_chip008/train_mix.npz
+  val_npz: runs/rebuild_stage2_loco_v1/folds/val_chip008/val_real.npz
+  output_root: runs/stage2_loss_ablation_v322/val_chip008
+
+runtime:
+  device: cuda
+  gpu_id: 0
+  epochs: 200
+  batch_size: 32
+  workers: 4
+  seed: 42
+  augment: true
+  rotate90: true
+  stop_on_error: true
+  skip_existing: false
+
+eval:
+  enabled: true
+  device: cuda
+  batch_size: 64
+  roi_radius: 20
+  rg_min_g: 0.02
+
+summary:
+  enabled: true
+  output_csv: runs/stage2_loss_ablation_v322/val_chip008/ablation_summary_auto.csv
+
+experiments:
+  - name: A_baseline
+    train_source: train_mix
+    loss_preset: baseline
+    extra_cli: &audit_cli
+      - "--early-stop"
+      - "--early-stop-patience"
+      - "30"
+      - "--early-stop-min-delta"
+      - "0.01"
+      - "--early-stop-min-epochs"
+      - "40"
+      - "--audit-epochs"
+      - "1,3,5,10,20,40,80,120"
+      - "--audit-modes"
+      - "label_shuffle_cross_gtindex_farthest,label_shuffle_cross_chip_pool_farthest,sig_zero,ref_scale,ref_shuffle_same_chip"
+      - "--audit-label-shuffle-mode"
+      - "cross_gtindex_farthest"
+      - "--audit-label-pool-npz"
+      - "runs/rebuild_stage2_loco_v1/folds/val_chip008/train_mix.npz"
+      - "--audit-label-pool-sample"
+      - "farthest"
+      - "--audit-label-pool-topk"
+      - "8"
+      - "--audit-label-pool-max-candidates"
+      - "0"
+      - "--audit-ref-scales"
+      - "0,0.2,1.0"
+      - "--audit-device"
+      - "cpu"
+      - "--audit-on-train-end"
+      - "--audit-on-best"
+      - "--no-audit-debug-repro"
+      - "--audit-ref-flag-warmup-epochs"
+      - "5"
+      - "--audit-psnr-gate-db"
+      - "19.0"
+      - "--audit-label-shuffle-min-drop-db-farthest"
+      - "3.0"
+      - "--audit-label-shuffle-min-drop-db-pool"
+      - "3.0"
+      - "--audit-pool-as-warn"
+      - "--audit-ref0-max-drop-db"
+      - "3.0"
+      - "--audit-signal-zero-min-drop-db"
+      - "3.0"
+      - "--sentinel-k"
+      - "16"
+      - "--sentinel-seed"
+      - "123"
+
+  - name: B_pseudoratio_005
+    train_source: train_mix
+    loss_preset: baseline_plus_pseudoratio
+    lambda_ratio: 0.05
+    extra_cli: *audit_cli
+
+  - name: Bplus_pseudoratio_010
+    train_source: train_mix
+    loss_preset: baseline_plus_pseudoratio
+    lambda_ratio: 0.10
+    extra_cli: *audit_cli
+
+  - name: C_logratio_005
+    train_source: train_mix
+    loss_preset: baseline_plus_logratio
+    lambda_logratio: 0.05
+    extra_cli: *audit_cli
+

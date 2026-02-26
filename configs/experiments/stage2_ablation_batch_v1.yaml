@@ -1,0 +1,71 @@
+# Stage2 batch ablation config (current project paths)
+# Usage:
+#   conda run -n microfluidics python scripts/run_stage2_ablation_batch.py \
+#     --config configs/experiments/stage2_ablation_batch_v1.yaml
+
+paths:
+  train_sources:
+    train_aug: runs/stage2_split_holdout_final/train_aug.npz
+    train_mix: runs/stage2_split_holdout_final/train_mix.npz
+  val_npz: runs/stage2_split_holdout_final/val_real.npz
+  output_root: runs/stage2_ablation_batch_v1
+
+runtime:
+  device: cuda
+  gpu_id: 0
+  epochs: 120
+  batch_size: 32
+  workers: 0
+  seed: 42
+  augment: false
+  rotate90: true
+  stop_on_error: true
+  skip_existing: true
+
+eval:
+  enabled: true
+  device: cuda
+  batch_size: 64
+  roi_radius: 20
+  rg_min_g: 0.02
+
+summary:
+  enabled: true
+  output_csv: runs/stage2_ablation_batch_v1/ablation_summary.csv
+
+experiments:
+  # D0: train_aug -> val_real
+  - name: A0_baseline_D0_train_aug
+    train_source: train_aug
+    loss_preset: baseline
+
+  - name: A1_baseline_plus_pseudoratio001_D0_train_aug
+    train_source: train_aug
+    loss_preset: baseline_plus_pseudoratio
+
+  - name: A1p_baseline_plus_pseudoratio005_D0_train_aug
+    train_source: train_aug
+    loss_preset: baseline_plus_pseudoratio
+    lambda_ratio: 0.05
+
+  - name: A2_mse_plus_pseudoratio001_D0_train_aug
+    train_source: train_aug
+    loss_preset: mse_plus_pseudoratio
+
+  - name: A2p_mse_plus_pseudoratio005_D0_train_aug
+    train_source: train_aug
+    loss_preset: mse_plus_pseudoratio
+    lambda_ratio: 0.05
+
+  - name: A3_mse_only_D0_train_aug
+    train_source: train_aug
+    loss_preset: mse_only
+
+  # D1: train_mix -> val_real
+  - name: A0_baseline_D1_train_mix
+    train_source: train_mix
+    loss_preset: baseline
+
+  - name: A1_baseline_plus_pseudoratio001_D1_train_mix
+    train_source: train_mix
+    loss_preset: baseline_plus_pseudoratio
