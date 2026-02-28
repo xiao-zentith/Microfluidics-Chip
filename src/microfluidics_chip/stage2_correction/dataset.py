@@ -7,6 +7,10 @@
   - 'ref_in': 参考图像 (N, H, W, 9) float32 [0, 1]
   - 'labels': 真值图像 (N, H, W, 3) float32 [0, 1]
 
+注意：NPZ 文件中图像以 BGR 格式存储（cv2.imread 原生格式），
+__getitem__ 中会统一转换为 RGB，确保模型在 RGB 空间下工作，
+即 tensor channel 0=R, 1=G, 2=B。
+
 v1.2 更新:
 - 在线增强简化为仅几何变换（光学增强已移至离线阶段）
 - 移除 aug_intensity 参数
@@ -135,10 +139,18 @@ class MicrofluidicDataset(Dataset):
         """
         real_idx = self.indices[idx]
         
-        # 获取 numpy 数据 (H, W, 3)
-        img_signal = self.target_in[real_idx].copy()
-        img_ref = self.ref_in[real_idx].copy()
-        img_gt = self.labels[real_idx].copy()
+        # 获取 numpy 数据并统一转换 BGR→RGB
+        # NPZ 以 BGR 格式存储（cv2.imread 原生），此处转为 RGB
+        # 确保 tensor channel 0=R, 1=G, 2=B
+        img_signal = self.target_in[real_idx][:, :, ::-1].copy()   # (H,W,3) BGR→RGB
+        img_gt = self.labels[real_idx][:, :, ::-1].copy()          # (H,W,3) BGR→RGB
+        # 9ch reference stack: [blank_BGR|ref2_BGR|ref1_BGR] → [blank_RGB|ref2_RGB|ref1_RGB]
+        ref_raw = self.ref_in[real_idx]
+        img_ref = np.concatenate([
+            ref_raw[:, :, 2::-1],    # blank: BGR→RGB
+            ref_raw[:, :, 5:2:-1],   # ref2:  BGR→RGB
+            ref_raw[:, :, 8:5:-1],   # ref1:  BGR→RGB
+        ], axis=2)                                                 # (H,W,9) all RGB
         
         # 在线几何增强（如果启用）:
         # sample one op and apply to (signal/ref/gt) synchronously.

@@ -279,6 +279,12 @@ def infer_stage2(
             "Allowed: blank_plus_inner2_geometry | fixed_indices"
         )
 
+    # BGR×3 → RGB×3: model was trained in RGB space (channel 0=R, 1=G, 2=B)
+    ref_stack = np.concatenate([
+        ref_stack[:, :, 2::-1],    # blank: BGR→RGB
+        ref_stack[:, :, 5:2:-1],   # ref2:  BGR→RGB
+        ref_stack[:, :, 8:5:-1],   # ref1:  BGR→RGB
+    ], axis=2)
     # (H,W,9) -> (1,9,H,W)
     ref_tensor = torch.from_numpy(ref_stack).permute(2, 0, 1).float().unsqueeze(0).to(device)
     logger.info(
@@ -296,8 +302,9 @@ def infer_stage2(
     with torch.no_grad():
         first_decode_stats: Optional[Dict[str, Any]] = None
         for i, slice_img in enumerate(chamber_slices):
-            # 转换为 tensor
-            signal_tensor = torch.from_numpy(slice_img).permute(2, 0, 1).float() / 255.0
+            # BGR→RGB, then to tensor (model expects RGB: ch0=R, ch1=G, ch2=B)
+            slice_rgb = slice_img[:, :, ::-1].copy()
+            signal_tensor = torch.from_numpy(slice_rgb).permute(2, 0, 1).float() / 255.0
             signal_tensor = signal_tensor.unsqueeze(0).to(device)  # (1, 3, H, W)
             
             # 推理
@@ -316,9 +323,10 @@ def infer_stage2(
                     f"raw[min,max]=[{float(decode_dbg['raw']['min']):.6f}, {float(decode_dbg['raw']['max']):.6f}]"
                 )
             
-            # 转换回 uint8 (H, W, 3)
+            # 转换回 uint8 (H, W, 3)，RGB→BGR 保持与输入一致（cv2 兼容）
             output_np = output.squeeze(0).cpu().permute(1, 2, 0).numpy()
             output_np = (output_np * 255).clip(0, 255).astype(np.uint8)
+            output_np = output_np[:, :, ::-1].copy()  # RGB→BGR
             
             corrected_slices.append(output_np)
     

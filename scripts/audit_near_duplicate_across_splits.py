@@ -56,6 +56,13 @@ def _normalize_float01(arr: np.ndarray) -> np.ndarray:
     return np.clip(x, 0.0, 1.0).astype(np.float32, copy=False)
 
 
+def _bgr3_to_rgb3_batch(x: np.ndarray) -> np.ndarray:
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim != 4 or int(arr.shape[-1]) != 3:
+        raise RuntimeError(f"Expected (N,H,W,3), got {arr.shape}")
+    return arr[:, :, :, ::-1].copy()
+
+
 def _to_uint8(img: np.ndarray) -> np.ndarray:
     x = np.clip(np.asarray(img, dtype=np.float32), 0.0, 1.0)
     return np.rint(x * 255.0).astype(np.uint8)
@@ -133,8 +140,9 @@ def main() -> int:
     if key not in train_payload.files or key not in val_payload.files:
         raise RuntimeError(f"Missing key '{key}' in train or val NPZ")
 
-    train_arr = _normalize_float01(train_payload[key])
-    val_arr = _normalize_float01(val_payload[key])
+    # Stage2 NPZ stores cv2-native BGR; dHash path is standardized in RGB semantics.
+    train_arr = _bgr3_to_rgb3_batch(_normalize_float01(train_payload[key]))
+    val_arr = _bgr3_to_rgb3_batch(_normalize_float01(val_payload[key]))
     if train_arr.ndim != 4 or val_arr.ndim != 4 or train_arr.shape[3] != 3 or val_arr.shape[3] != 3:
         raise RuntimeError(f"Invalid array shapes for near-duplicate: train={train_arr.shape}, val={val_arr.shape}")
 

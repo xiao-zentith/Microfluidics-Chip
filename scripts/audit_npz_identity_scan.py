@@ -54,6 +54,27 @@ def _normalize_float01(arr: np.ndarray) -> np.ndarray:
     return np.clip(x, 0.0, 1.0).astype(np.float32, copy=False)
 
 
+def _bgr3_to_rgb3_batch(x: np.ndarray) -> np.ndarray:
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim != 4 or int(arr.shape[-1]) != 3:
+        raise RuntimeError(f"Expected (N,H,W,3), got {arr.shape}")
+    return arr[:, :, :, ::-1].copy()
+
+
+def _bgr9_to_rgb9_stack_batch(x: np.ndarray) -> np.ndarray:
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim != 4 or int(arr.shape[-1]) != 9:
+        raise RuntimeError(f"Expected (N,H,W,9), got {arr.shape}")
+    return np.concatenate(
+        [
+            arr[:, :, :, 2::-1],   # blank: BGR->RGB
+            arr[:, :, :, 5:2:-1],  # ref2:  BGR->RGB
+            arr[:, :, :, 8:5:-1],  # ref1:  BGR->RGB
+        ],
+        axis=3,
+    ).copy()
+
+
 def _stats_quantiles(values: np.ndarray) -> Dict[str, float]:
     arr = np.asarray(values, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
@@ -167,9 +188,10 @@ def compute_identity_scan(npz_path: Path, topk_affine: int = 200) -> IdentitySca
         if k not in payload.files:
             raise RuntimeError(f"Missing key in {npz_path}: {k}")
 
-    target = _normalize_float01(payload["target_in"])
-    ref = _normalize_float01(payload["ref_in"])
-    label = _normalize_float01(payload["labels"])
+    # Stage2 NPZ stores cv2-native BGR channels; scan metrics are defined in RGB space.
+    target = _bgr3_to_rgb3_batch(_normalize_float01(payload["target_in"]))
+    ref = _bgr9_to_rgb9_stack_batch(_normalize_float01(payload["ref_in"]))
+    label = _bgr3_to_rgb3_batch(_normalize_float01(payload["labels"]))
 
     if target.ndim != 4 or ref.ndim != 4 or label.ndim != 4:
         raise RuntimeError(f"Invalid dims in {npz_path}: target={target.shape}, ref={ref.shape}, label={label.shape}")

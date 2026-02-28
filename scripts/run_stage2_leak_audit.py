@@ -74,6 +74,27 @@ def _normalize_float01(arr: np.ndarray) -> np.ndarray:
     return np.clip(x, 0.0, 1.0).astype(np.float32, copy=False)
 
 
+def _bgr3_to_rgb3_batch(x: np.ndarray) -> np.ndarray:
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim != 4 or int(arr.shape[-1]) != 3:
+        raise ValueError(f"Expected (N,H,W,3), got {arr.shape}")
+    return arr[:, :, :, ::-1].copy()
+
+
+def _bgr9_to_rgb9_stack_batch(x: np.ndarray) -> np.ndarray:
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim != 4 or int(arr.shape[-1]) != 9:
+        raise ValueError(f"Expected (N,H,W,9), got {arr.shape}")
+    return np.concatenate(
+        [
+            arr[:, :, :, 2::-1],   # blank: BGR->RGB
+            arr[:, :, :, 5:2:-1],  # ref2:  BGR->RGB
+            arr[:, :, :, 8:5:-1],  # ref1:  BGR->RGB
+        ],
+        axis=3,
+    ).copy()
+
+
 def _trace_chip_ids(npz: Path) -> List[str]:
     payload = np.load(npz.resolve(), allow_pickle=True)
     if "trace_chip_id" not in payload.files:
@@ -86,8 +107,8 @@ def _identity_near_zero_count(npz: Path, thr: float = 1e-6) -> int:
     payload = np.load(npz.resolve(), allow_pickle=True)
     if "target_in" not in payload.files or "labels" not in payload.files:
         return -1
-    x = _normalize_float01(payload["target_in"])
-    y = _normalize_float01(payload["labels"])
+    x = _bgr3_to_rgb3_batch(_normalize_float01(payload["target_in"]))
+    y = _bgr3_to_rgb3_batch(_normalize_float01(payload["labels"]))
     if x.shape != y.shape or x.ndim != 4:
         return -1
     diff = np.abs(x - y)
@@ -199,9 +220,10 @@ def _run_viz_sanity(
     viz_dir.mkdir(parents=True, exist_ok=True)
 
     payload = np.load(npz_path.resolve(), allow_pickle=True)
-    signal = _normalize_float01(payload["target_in"])
-    ref = _normalize_float01(payload["ref_in"])
-    gt = _normalize_float01(payload["labels"])
+    # NPZ stores cv2-native BGR channels; audit visual sanity runs in RGB space.
+    signal = _bgr3_to_rgb3_batch(_normalize_float01(payload["target_in"]))
+    ref = _bgr9_to_rgb9_stack_batch(_normalize_float01(payload["ref_in"]))
+    gt = _bgr3_to_rgb3_batch(_normalize_float01(payload["labels"]))
 
     n = int(signal.shape[0])
     if n <= 0:

@@ -40,6 +40,36 @@ def _to_u8(img: np.ndarray) -> np.ndarray:
     return np.clip(x, 0.0, 255.0).astype(np.uint8)
 
 
+def _normalize_float01(img: np.ndarray) -> np.ndarray:
+    x = np.asarray(img, dtype=np.float32)
+    if x.size == 0:
+        return x
+    if np.nanmax(x) > 1.5:
+        x = x / 255.0
+    return np.clip(x, 0.0, 1.0).astype(np.float32, copy=False)
+
+
+def _bgr3_to_rgb3(img_hwc3: np.ndarray) -> np.ndarray:
+    arr = np.asarray(img_hwc3)
+    if arr.ndim != 3 or int(arr.shape[-1]) != 3:
+        raise RuntimeError(f"Expected (H,W,3), got {arr.shape}")
+    return arr[:, :, ::-1].copy()
+
+
+def _bgr9_to_rgb9_stack(img_hwc9: np.ndarray) -> np.ndarray:
+    arr = np.asarray(img_hwc9)
+    if arr.ndim != 3 or int(arr.shape[-1]) != 9:
+        raise RuntimeError(f"Expected (H,W,9), got {arr.shape}")
+    return np.concatenate(
+        [
+            arr[:, :, 2::-1],   # blank: BGR->RGB
+            arr[:, :, 5:2:-1],  # ref2:  BGR->RGB
+            arr[:, :, 8:5:-1],  # ref1:  BGR->RGB
+        ],
+        axis=2,
+    ).copy()
+
+
 def _plot_split_overview(summary: Dict[str, object], out_png: Path) -> None:
     labels = ["raw", "aug"]
     total = [int(summary.get("n_dirty_total_raw", 0)), int(summary.get("n_dirty_total_aug", 0))]
@@ -153,9 +183,10 @@ def _plot_sample_grid(
         axes = np.expand_dims(axes, axis=0)
 
     for rr, idx in enumerate(indices):
-        x = _to_u8(x_arr[idx])
-        y = _to_u8(y_arr[idx])
-        r = _to_u8(r_arr[idx])
+        # Stage2 NPZ stores cv2-native BGR; review panels should follow RGB semantics.
+        x = _to_u8(_bgr3_to_rgb3(_normalize_float01(x_arr[idx])))
+        y = _to_u8(_bgr3_to_rgb3(_normalize_float01(y_arr[idx])))
+        r = _to_u8(_bgr9_to_rgb9_stack(_normalize_float01(r_arr[idx])))
         ref_blank = r[:, :, 0:3]
         ref_2 = r[:, :, 3:6]
         ref_1 = r[:, :, 6:9]
@@ -228,10 +259,10 @@ def _plot_raw_aug_pairs(
 
     for rr, (raw_i, aug_i) in enumerate(pairs):
         panels = [
-            _to_u8(x_arr[raw_i]),
-            _to_u8(x_arr[aug_i]),
-            _to_u8(y_arr[raw_i]),
-            _to_u8(y_arr[aug_i]),
+            _to_u8(_bgr3_to_rgb3(_normalize_float01(x_arr[raw_i]))),
+            _to_u8(_bgr3_to_rgb3(_normalize_float01(x_arr[aug_i]))),
+            _to_u8(_bgr3_to_rgb3(_normalize_float01(y_arr[raw_i]))),
+            _to_u8(_bgr3_to_rgb3(_normalize_float01(y_arr[aug_i]))),
         ]
         titles = ["raw signal", "aug signal", "raw label", "aug label"]
         for cc, (img, title) in enumerate(zip(panels, titles)):

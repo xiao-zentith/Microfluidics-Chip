@@ -147,7 +147,9 @@ def apply_isp_degradation(
     
     I_aug = Gamma(Exposure(WhiteBal(I_raw * M_illum))) + N_shot
     
-    用于离线全图增强，在切片前应用
+    用于离线全图增强，在切片前应用。
+    注意：本函数在 BGR 空间下操作（输入来自 cv2.imread），
+    BGR→RGB 的转换在 Dataset.__getitem__ 加载阶段完成。
     
     :param image: 输入全图 uint8 [0, 255] 或 float32 [0, 1]
     :param illum_strength: 光照场强度

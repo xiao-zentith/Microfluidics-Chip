@@ -73,6 +73,13 @@ def _normalize_float01(arr: np.ndarray) -> np.ndarray:
     return np.clip(x, 0.0, 1.0).astype(np.float32, copy=False)
 
 
+def _bgr3_to_rgb3_batch(x: np.ndarray) -> np.ndarray:
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim != 4 or int(arr.shape[-1]) != 3:
+        raise RuntimeError(f"Expected (N,H,W,3), got {arr.shape}")
+    return arr[:, :, :, ::-1].copy()
+
+
 def _stats_quantiles(values: np.ndarray) -> Dict[str, float]:
     arr = np.asarray(values, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
@@ -105,8 +112,9 @@ def _error_before_stats(npz_path: Path) -> Dict[str, Any]:
             "mse_quantiles": _stats_quantiles(np.asarray([], dtype=np.float32)),
             "psnr_quantiles": _stats_quantiles(np.asarray([], dtype=np.float32)),
         }
-    x = _normalize_float01(payload["target_in"])
-    y = _normalize_float01(payload["labels"])
+    # Stage2 NPZ stores cv2-native BGR; keep diagnostics aligned to RGB semantics.
+    x = _bgr3_to_rgb3_batch(_normalize_float01(payload["target_in"]))
+    y = _bgr3_to_rgb3_batch(_normalize_float01(payload["labels"]))
     if x.shape != y.shape or x.ndim != 4:
         raise RuntimeError(f"error_before stats shape mismatch in {npz_path}: {x.shape} vs {y.shape}")
     n = int(x.shape[0])
