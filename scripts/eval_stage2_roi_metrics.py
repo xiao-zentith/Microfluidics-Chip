@@ -21,6 +21,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from microfluidics_chip.stage2_correction.models.dual_stream_unet import RefGuidedUNet
+from microfluidics_chip.stage2_correction.models.ccm_affine_v1 import CCMAffineV1
+from microfluidics_chip.stage2_correction.models.ccm_smallres_v1 import CCMSmallResV1
+from microfluidics_chip.stage2_correction.models.ccm_smallres_v2 import CCMSmallResV2
 from microfluidics_chip.stage2_correction.losses import resolve_ratio_mask_effective
 from microfluidics_chip.stage2_correction.output_decode import decode_stage2_output
 from microfluidics_chip.stage2_correction.roi_utils import (
@@ -103,6 +106,29 @@ def _normalize_float01(arr: np.ndarray) -> np.ndarray:
     return np.clip(x, 0.0, 1.0).astype(np.float32, copy=False)
 
 
+def _bgr3_to_rgb3_batch(x: np.ndarray) -> np.ndarray:
+    """Convert (N,H,W,3) BGR batch to RGB batch."""
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim != 4 or int(arr.shape[-1]) != 3:
+        raise ValueError(f"Expected (N,H,W,3), got {arr.shape}")
+    return arr[:, :, :, ::-1].copy()
+
+
+def _bgr9_to_rgb9_stack_batch(x: np.ndarray) -> np.ndarray:
+    """Convert (N,H,W,9) [blank/ref2/ref1 in BGR] to RGB-per-slice stack."""
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim != 4 or int(arr.shape[-1]) != 9:
+        raise ValueError(f"Expected (N,H,W,9), got {arr.shape}")
+    return np.concatenate(
+        [
+            arr[:, :, :, 2::-1],   # blank: BGR->RGB
+            arr[:, :, :, 5:2:-1],  # ref2:  BGR->RGB
+            arr[:, :, :, 8:5:-1],  # ref1:  BGR->RGB
+        ],
+        axis=3,
+    ).copy()
+
+
 def _ssim_global_from_vectors(x: np.ndarray, y: np.ndarray) -> float:
     """Simple global SSIM proxy on 1D vectors (ROI pixels flattened)."""
     c1 = 0.01 ** 2
@@ -165,6 +191,19 @@ def _roi_mse_np(a: np.ndarray, b: np.ndarray, roi_mask_bool: np.ndarray) -> floa
     if roi_vals.size == 0:
         return float("nan")
     return float(np.mean(roi_vals))
+
+
+def _safe_rg_ratio(
+    r_mean: float,
+    g_mean: float,
+    *,
+    eps: float,
+    denom_floor: float,
+) -> float:
+    # rg_denom_floor is an analysis-time denominator floor.
+    # It is distinct from rg_min_g valid-gate logic.
+    g_safe = max(float(g_mean), float(denom_floor))
+    return float(float(r_mean) / (g_safe + float(eps)))
 
 
 def _safe_trace_value(arr: Optional[np.ndarray], idx: int) -> str:
@@ -332,7 +371,7 @@ def _load_ref_pool(
         payload = np.load(path.resolve(), allow_pickle=True)
         if "ref_in" not in payload.files:
             return
-        ref_arr = _normalize_float01(payload["ref_in"])
+        ref_arr = _bgr9_to_rgb9_stack_batch(_normalize_float01(payload["ref_in"]))
         if ref_arr.ndim != 4 or ref_arr.shape[3] != 9:
             return
         if ref_arr.shape[1] != h or ref_arr.shape[2] != w:
@@ -387,7 +426,7 @@ def _load_label_pool(
         payload = np.load(path.resolve(), allow_pickle=True)
         if "labels" not in payload.files or "trace_chip_id" not in payload.files:
             return
-        labels = _normalize_float01(payload["labels"])
+        labels = _bgr3_to_rgb3_batch(_normalize_float01(payload["labels"]))
         if labels.ndim != 4 or labels.shape[3] != 3:
             return
         if labels.shape[1] != h or labels.shape[2] != w:
@@ -1081,7 +1120,7 @@ def _compute_gt_retrieval(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate Stage2 with ROI metrics and RG-ratio diagnostics.")
     parser.add_argument("--npz", type=Path, required=True, help="Evaluation NPZ (e.g., val_real.npz)")
-    parser.add_argument("--weights", type=Path, required=True, help="Model weights path")
+    parser.add_argument("--weights", type=Path, required=False, default=None, help="Model weights path (required when --inference-mode=model)")
     parser.add_argument("--output-dir", type=Path, required=True, help="Output directory")
     parser.add_argument("--device", type=str, default="cuda", help="cuda/cpu")
     parser.add_argument("--batch-size", type=int, default=64)
@@ -1089,6 +1128,14 @@ def main() -> int:
     parser.add_argument("--with-ssim", action="store_true", help="Compute optional ROI-SSIM proxy")
     parser.add_argument("--eps", type=float, default=1e-8)
     parser.add_argument("--rg-min-g", type=float, default=0.02, help="Only compute RG rel_err when G_mean_gt >= rg_min_g")
+    parser.add_argument("--r-channel-idx", type=int, default=0, help="Channel index used as R for RG metrics.")
+    parser.add_argument("--g-channel-idx", type=int, default=1, help="Channel index used as G for RG metrics.")
+    parser.add_argument(
+        "--rg-denom-floor",
+        type=float,
+        default=0.0,
+        help="Analysis-only floor for RG denominator: G_safe=max(G, rg_denom_floor).",
+    )
     parser.add_argument("--ratio-eps", type=float, default=1e-4, help="Ratio-loss epsilon for forensic diagnostics.")
     parser.add_argument("--ratio-valid-min-g", type=float, default=0.02, help="Ratio valid gate threshold for forensic diagnostics.")
     parser.add_argument(
@@ -1155,7 +1202,22 @@ def main() -> int:
     parser.add_argument("--no-strict-label-shuffle", dest="strict_label_shuffle", action="store_false")
     parser.add_argument("--shuffle-seed", type=int, default=42, help="Seed for ref/label shuffling.")
     parser.add_argument("--max-batches", type=int, default=0, help="Eval at most N batches (0=all)")
+    parser.add_argument("--model-family", type=str, default="ref_unet", choices=["ref_unet", "ccm_affine_v1", "ccm_smallres_v1", "ccm_smallres_v2"], help="Model family")
+    parser.add_argument("--ccm-sm-scale", type=float, default=0.1, help="CCM matrix delta scale")
+    parser.add_argument("--ccm-sb-scale", type=float, default=0.05, help="CCM bias delta scale")
+    parser.add_argument("--delta-small-scale", type=float, default=0.10, help="ccm_smallres_v1 residual amplitude scale")
+    parser.add_argument("--g-guardrail-floor", type=float, default=0.02, help="ccm_smallres_v2 G-channel guardrail floor")
+    parser.add_argument("--g-guardrail-drop-max", type=float, default=0.05, help="ccm_smallres_v2 max allowed G drop vs pred_ccm")
+    parser.add_argument("--g-guardrail-enabled", action="store_true", help="Enable ccm_smallres_v2 G guardrail")
+    parser.add_argument("--no-g-guardrail-enabled", dest="g_guardrail_enabled", action="store_false")
     parser.add_argument("--model-output-mode", type=str, default="direct", choices=["direct", "residual"], help="Model output decode mode.")
+    parser.add_argument(
+        "--inference-mode",
+        type=str,
+        default="model",
+        choices=["model", "no_correction"],
+        help="Inference path: model=normal forward; no_correction=pred=target_in.",
+    )
     parser.add_argument("--ref-pool-npz", type=Path, default=None, help="Optional NPZ as ref pool for cross-chip shuffle.")
     parser.add_argument("--ref-pool-dir", type=Path, default=None, help="Optional directory of NPZ files as ref pool.")
     parser.add_argument("--strict-ref-mode", action="store_true", help="Fail if requested ref mode cannot be satisfied.")
@@ -1166,6 +1228,7 @@ def main() -> int:
     parser.set_defaults(label_pool_allow_same_chip=False)
     parser.set_defaults(use_roi_mask=True)
     parser.set_defaults(ratio_debug_zero_error=True)
+    parser.set_defaults(g_guardrail_enabled=True)
     args = parser.parse_args()
     try:
         ratio_mask_effective = resolve_ratio_mask_effective(
@@ -1176,6 +1239,31 @@ def main() -> int:
         raise RuntimeError(str(e)) from e
     if args.ratio_denom_min is not None and float(args.ratio_denom_min) <= 0.0:
         raise RuntimeError("--ratio-denom-min must be > 0 when specified.")
+    model_family = str(args.model_family).strip().lower()
+    if model_family not in ("ref_unet", "ccm_affine_v1", "ccm_smallres_v1", "ccm_smallres_v2"):
+        raise RuntimeError(f"Unsupported --model-family={args.model_family}")
+    if float(args.ccm_sm_scale) <= 0.0 or float(args.ccm_sb_scale) <= 0.0:
+        raise RuntimeError("--ccm-sm-scale/--ccm-sb-scale must be > 0")
+    if float(args.delta_small_scale) <= 0.0:
+        raise RuntimeError("--delta-small-scale must be > 0")
+    if float(args.g_guardrail_floor) < 0.0:
+        raise RuntimeError("--g-guardrail-floor must be >= 0")
+    if float(args.g_guardrail_drop_max) < 0.0:
+        raise RuntimeError("--g-guardrail-drop-max must be >= 0")
+    r_channel_idx = int(args.r_channel_idx)
+    g_channel_idx = int(args.g_channel_idx)
+    if r_channel_idx not in (0, 1, 2):
+        raise RuntimeError("--r-channel-idx must be one of {0,1,2}")
+    if g_channel_idx not in (0, 1, 2):
+        raise RuntimeError("--g-channel-idx must be one of {0,1,2}")
+    if r_channel_idx == g_channel_idx:
+        raise RuntimeError("--r-channel-idx and --g-channel-idx must be different")
+    rg_denom_floor = float(args.rg_denom_floor)
+    if rg_denom_floor < 0.0:
+        raise RuntimeError("--rg-denom-floor must be >= 0")
+    inference_mode = str(args.inference_mode).strip().lower()
+    if inference_mode not in ("model", "no_correction"):
+        raise RuntimeError(f"Unsupported --inference-mode={args.inference_mode}")
 
     out_dir = args.output_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1185,9 +1273,10 @@ def main() -> int:
         if k not in data.files:
             raise RuntimeError(f"Missing key in NPZ: {k}")
 
-    signal_all = _normalize_float01(data["target_in"])
-    ref_all = _normalize_float01(data["ref_in"])
-    gt_all = _normalize_float01(data["labels"])
+    # NPZ stores cv2-native BGR channels; eval normalizes all tensors to RGB.
+    signal_all = _bgr3_to_rgb3_batch(_normalize_float01(data["target_in"]))
+    ref_all = _bgr9_to_rgb9_stack_batch(_normalize_float01(data["ref_in"]))
+    gt_all = _bgr3_to_rgb3_batch(_normalize_float01(data["labels"]))
 
     if signal_all.ndim != 4 or gt_all.ndim != 4 or ref_all.ndim != 4:
         raise RuntimeError(f"Invalid dims: signal={signal_all.shape}, ref={ref_all.shape}, gt={gt_all.shape}")
@@ -1342,16 +1431,50 @@ def main() -> int:
         print("[WARN] CUDA unavailable, fallback to CPU.")
     device = torch.device(args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu")
 
-    model = RefGuidedUNet(
-        signal_channels=3,
-        ref_channels=9,
-        out_channels=3,
-        features=[64, 128, 256, 512],
-    ).to(device)
-    if not args.weights.exists():
-        raise FileNotFoundError(f"Weights not found: {args.weights}")
-    model.load_state_dict(torch.load(args.weights, map_location=device))
-    model.eval()
+    model: Optional[torch.nn.Module] = None
+    if inference_mode == "model":
+        if args.weights is None:
+            raise RuntimeError("--weights is required when --inference-mode=model")
+        if not args.weights.exists():
+            raise FileNotFoundError(f"Weights not found: {args.weights}")
+        if model_family == "ref_unet":
+            model = RefGuidedUNet(
+                signal_channels=3,
+                ref_channels=9,
+                out_channels=3,
+                features=[64, 128, 256, 512],
+            ).to(device)
+        elif model_family == "ccm_affine_v1":
+            model = CCMAffineV1(
+                signal_channels=3,
+                ref_channels=9,
+                out_channels=3,
+                sm_scale=float(args.ccm_sm_scale),
+                sb_scale=float(args.ccm_sb_scale),
+            ).to(device)
+        elif model_family == "ccm_smallres_v1":
+            model = CCMSmallResV1(
+                signal_channels=3,
+                ref_channels=9,
+                out_channels=3,
+                sm_scale=float(args.ccm_sm_scale),
+                sb_scale=float(args.ccm_sb_scale),
+                delta_small_scale=float(args.delta_small_scale),
+            ).to(device)
+        else:
+            model = CCMSmallResV2(
+                signal_channels=3,
+                ref_channels=9,
+                out_channels=3,
+                sm_scale=float(args.ccm_sm_scale),
+                sb_scale=float(args.ccm_sb_scale),
+                delta_small_scale=float(args.delta_small_scale),
+                g_guardrail_floor=float(args.g_guardrail_floor),
+                g_guardrail_drop_max=float(args.g_guardrail_drop_max),
+                g_guardrail_enabled=bool(args.g_guardrail_enabled),
+            ).to(device)
+        model.load_state_dict(torch.load(args.weights, map_location=device))
+        model.eval()
 
     roi_mask_t = build_circular_roi_mask_torch(
         height=h,
@@ -1372,17 +1495,29 @@ def main() -> int:
     all_delta_abs_mean_roi: List[float] = []
     all_delta_l2_mean_roi: List[float] = []
     all_changed_pixel_frac_roi_t001: List[float] = []
+    all_delta_small_abs_mean_roi: List[float] = []
+    all_delta_small_l2_mean_roi: List[float] = []
     all_ssim_roi: List[float] = []
     all_rg_abs: List[float] = []
     all_rg_abs_valid: List[float] = []
+    all_rg_abs_ccm_only: List[float] = []
+    all_rg_abs_ccm_only_valid: List[float] = []
     all_rg_signed: List[float] = []
     all_rg_rel: List[float] = []
+    all_psnr_roi_ccm_only: List[float] = []
+    all_psnr_roi_gain_final_minus_ccm_only: List[float] = []
+    all_rg_abs_err_gain_final_minus_ccm_only: List[float] = []
     all_g_mean_gt: List[float] = []
+    all_g_mean_pred: List[float] = []
     all_r_mean_err: List[float] = []
     all_r_mean_abs_err: List[float] = []
     all_g_mean_err: List[float] = []
     all_g_mean_abs_err: List[float] = []
     all_ratio_loss_eval: List[float] = []
+    all_ccm_m_dist_fro: List[float] = []
+    all_ccm_b_norm: List[float] = []
+    all_g_guardrail_applied_frac: List[float] = []
+    all_g_guardrail_applied_count: List[float] = []
     pred_eval_used: List[np.ndarray] = []
     used_local_indices: List[int] = []
     first_raw_range: Optional[Dict[str, float]] = None
@@ -1400,14 +1535,51 @@ def main() -> int:
             rb = r_t[s:e].to(device)
             yb = y_t[s:e].to(device)
 
-            raw_out = model(xb, rb)
-            pred, _, decode_dbg = decode_stage2_output(
-                raw_out=raw_out,
-                signal_in=xb,
-                mode=str(args.model_output_mode).strip().lower(),
-                check_sigmoid=True,
-                context="eval_stage2_roi_metrics",
-            )
+            ccm_aux_batch: Optional[Dict[str, torch.Tensor]] = None
+            pred_ccm_batch: Optional[torch.Tensor] = None
+            delta_small_batch: Optional[torch.Tensor] = None
+            if inference_mode == "no_correction":
+                pred = torch.clamp(xb, 0.0, 1.0)
+                delta_tmp = pred - xb
+                decode_dbg = {
+                    "raw": {
+                        "min": float(pred.min().item()),
+                        "max": float(pred.max().item()),
+                    },
+                    "delta_abs_mean": float(torch.mean(torch.abs(delta_tmp)).item()),
+                    "delta_l2_mean": float(torch.mean(delta_tmp * delta_tmp).item()),
+                }
+            else:
+                if model is None:
+                    raise RuntimeError("Internal error: model is None under inference_mode=model")
+                model_out = model(xb, rb)
+                if model_family in ("ccm_affine_v1", "ccm_smallres_v1", "ccm_smallres_v2"):
+                    if not isinstance(model_out, tuple) or len(model_out) < 1:
+                        raise RuntimeError(f"{model_family} must return (pred, aux)")
+                    pred = torch.clamp(model_out[0], 0.0, 1.0)
+                    ccm_aux_batch = model_out[1] if len(model_out) >= 2 and isinstance(model_out[1], dict) else None
+                    if ccm_aux_batch is not None:
+                        if isinstance(ccm_aux_batch.get("pred_ccm"), torch.Tensor):
+                            pred_ccm_batch = torch.clamp(ccm_aux_batch["pred_ccm"], 0.0, 1.0)
+                        if isinstance(ccm_aux_batch.get("delta_small"), torch.Tensor):
+                            delta_small_batch = ccm_aux_batch["delta_small"]
+                    delta_tmp = pred - xb
+                    decode_dbg = {
+                        "raw": {
+                            "min": float(pred.min().item()),
+                            "max": float(pred.max().item()),
+                        },
+                        "delta_abs_mean": float(torch.mean(torch.abs(delta_tmp)).item()),
+                        "delta_l2_mean": float(torch.mean(delta_tmp * delta_tmp).item()),
+                    }
+                else:
+                    pred, _, decode_dbg = decode_stage2_output(
+                        raw_out=model_out,
+                        signal_in=xb,
+                        mode=str(args.model_output_mode).strip().lower(),
+                        check_sigmoid=True,
+                        context="eval_stage2_roi_metrics",
+                    )
             if first_raw_range is None:
                 first_raw_range = {
                     "min": float(decode_dbg["raw"]["min"]),
@@ -1415,7 +1587,8 @@ def main() -> int:
                 }
                 print(
                     "[INFO] output decode "
-                    f"mode={str(args.model_output_mode).strip().lower()} "
+                    f"inference_mode={inference_mode} "
+                    f"decode_mode={str(args.model_output_mode).strip().lower()} "
                     f"raw[min,max]=[{first_raw_range['min']:.6f}, {first_raw_range['max']:.6f}]"
                 )
             yb = torch.clamp(yb, 0.0, 1.0)
@@ -1427,10 +1600,37 @@ def main() -> int:
             psnr_roi_before = psnr_from_mse_torch(mse=mse_roi_before, max_val=1.0, eps=1e-12)
             mse_roi = masked_mse_torch(pred=pred, target=yb, mask_1x1hw=roi_mask_t, eps=1e-12)
             psnr_roi = psnr_from_mse_torch(mse=mse_roi, max_val=1.0, eps=1e-12)
+            psnr_roi_ccm_only_batch: Optional[torch.Tensor] = None
+            if pred_ccm_batch is not None:
+                mse_roi_ccm = masked_mse_torch(pred=pred_ccm_batch, target=yb, mask_1x1hw=roi_mask_t, eps=1e-12)
+                psnr_roi_ccm_only_batch = psnr_from_mse_torch(mse=mse_roi_ccm, max_val=1.0, eps=1e-12)
 
             pred_np = pred.detach().cpu().permute(0, 2, 3, 1).numpy()
             gt_np = yb.detach().cpu().permute(0, 2, 3, 1).numpy()
             xb_before_np_batch = xb_before.detach().cpu().permute(0, 2, 3, 1).numpy()
+            pred_ccm_np_batch = (
+                pred_ccm_batch.detach().cpu().permute(0, 2, 3, 1).numpy()
+                if pred_ccm_batch is not None
+                else None
+            )
+            delta_small_np_batch = (
+                delta_small_batch.detach().cpu().permute(0, 2, 3, 1).numpy()
+                if delta_small_batch is not None
+                else None
+            )
+            ccm_m_dist_batch = None
+            ccm_b_norm_batch = None
+            g_guardrail_frac_batch = None
+            g_guardrail_count_batch = None
+            if ccm_aux_batch is not None:
+                if isinstance(ccm_aux_batch.get("ccm_m_dist_fro"), torch.Tensor):
+                    ccm_m_dist_batch = ccm_aux_batch["ccm_m_dist_fro"].detach().cpu().numpy()
+                if isinstance(ccm_aux_batch.get("ccm_b_norm"), torch.Tensor):
+                    ccm_b_norm_batch = ccm_aux_batch["ccm_b_norm"].detach().cpu().numpy()
+                if isinstance(ccm_aux_batch.get("g_guardrail_applied_frac"), torch.Tensor):
+                    g_guardrail_frac_batch = ccm_aux_batch["g_guardrail_applied_frac"].detach().cpu().numpy()
+                if isinstance(ccm_aux_batch.get("g_guardrail_applied_count"), torch.Tensor):
+                    g_guardrail_count_batch = ccm_aux_batch["g_guardrail_applied_count"].detach().cpu().numpy()
 
             for i in range(e - s):
                 idx_local = int(s + i)
@@ -1438,19 +1638,31 @@ def main() -> int:
                 p = pred_np[i]
                 g = gt_np[i]
                 x_before_np = xb_before_np_batch[i]
+                p_ccm_only = (pred_ccm_np_batch[i] if pred_ccm_np_batch is not None else None)
+                d_small = (delta_small_np_batch[i] if delta_small_np_batch is not None else None)
 
                 pred_eval_used.append(p)
                 used_local_indices.append(idx_local)
 
                 p_ch = roi_channel_means_np(p, roi_mask_np)
                 g_ch = roi_channel_means_np(g, roi_mask_np)
-                r_mean_pred = float(p_ch[0])
-                g_mean_pred = float(p_ch[1])
-                r_mean_gt = float(g_ch[0])
-                g_mean_gt = float(g_ch[1])
+                r_mean_pred = float(p_ch[r_channel_idx])
+                g_mean_pred = float(p_ch[g_channel_idx])
+                r_mean_gt = float(g_ch[r_channel_idx])
+                g_mean_gt = float(g_ch[g_channel_idx])
 
-                rg_pred = float(r_mean_pred / (g_mean_pred + float(args.eps)))
-                rg_gt = float(r_mean_gt / (g_mean_gt + float(args.eps)))
+                rg_pred = _safe_rg_ratio(
+                    r_mean_pred,
+                    g_mean_pred,
+                    eps=float(args.eps),
+                    denom_floor=rg_denom_floor,
+                )
+                rg_gt = _safe_rg_ratio(
+                    r_mean_gt,
+                    g_mean_gt,
+                    eps=float(args.eps),
+                    denom_floor=rg_denom_floor,
+                )
                 r_err = float(r_mean_pred - r_mean_gt)
                 g_err = float(g_mean_pred - g_mean_gt)
                 rg_signed = float(rg_pred - rg_gt)
@@ -1468,6 +1680,29 @@ def main() -> int:
                     rg_rel = float("nan")
                     rg_abs_valid = float("nan")
                     rg_rel_valid = float("nan")
+
+                rg_abs_ccm_only = float("nan")
+                rg_abs_ccm_only_valid = float("nan")
+                psnr_roi_ccm_only_i = float("nan")
+                psnr_roi_gain_final_minus_ccm_only_i = float("nan")
+                rg_abs_err_gain_final_minus_ccm_only_i = float("nan")
+                if p_ccm_only is not None:
+                    pccm_ch = roi_channel_means_np(p_ccm_only, roi_mask_np)
+                    rg_pred_ccm = _safe_rg_ratio(
+                        float(pccm_ch[r_channel_idx]),
+                        float(pccm_ch[g_channel_idx]),
+                        eps=float(args.eps),
+                        denom_floor=rg_denom_floor,
+                    )
+                    rg_abs_ccm_only = float(abs(rg_pred_ccm - rg_gt))
+                    if float(g_mean_gt) >= float(args.rg_min_g):
+                        rg_abs_ccm_only_valid = rg_abs_ccm_only
+                    if psnr_roi_ccm_only_batch is not None:
+                        psnr_roi_ccm_only_i = float(psnr_roi_ccm_only_batch[i].item())
+                        psnr_roi_gain_final_minus_ccm_only_i = float(psnr_roi[i].item() - psnr_roi_ccm_only_i)
+                    if np.isfinite(rg_abs_ccm_only):
+                        # Positive means final has lower RG absolute error than ccm_only.
+                        rg_abs_err_gain_final_minus_ccm_only_i = float(rg_abs_ccm_only - rg_abs)
 
                 ratio_loss_value_eval = _ratio_loss_value_np(
                     pred_img=p,
@@ -1527,12 +1762,31 @@ def main() -> int:
                     "rg_ratio_err": rg_signed,
                     "rg_ratio_abs_err": rg_abs,
                     "rg_ratio_rel_err": rg_rel,
+                    "r_channel_idx": r_channel_idx,
+                    "g_channel_idx": g_channel_idx,
+                    "rg_denom_floor": rg_denom_floor,
                     "rg_rel_valid": int(float(g_mean_gt) >= float(args.rg_min_g)),
                     "RG_abs_err_valid": rg_abs_valid,
                     "RG_rel_err_valid": rg_rel_valid,
                     "G_mean_gt": g_mean_gt,
                     "ratio_loss_value_eval": float(ratio_loss_value_eval),
                 }
+                ccm_m_dist_i = float("nan")
+                ccm_b_norm_i = float("nan")
+                g_guardrail_applied_frac_i = float("nan")
+                g_guardrail_applied_count_i = float("nan")
+                if ccm_m_dist_batch is not None and i < len(ccm_m_dist_batch):
+                    ccm_m_dist_i = float(ccm_m_dist_batch[i])
+                if ccm_b_norm_batch is not None and i < len(ccm_b_norm_batch):
+                    ccm_b_norm_i = float(ccm_b_norm_batch[i])
+                if g_guardrail_frac_batch is not None and i < len(g_guardrail_frac_batch):
+                    g_guardrail_applied_frac_i = float(g_guardrail_frac_batch[i])
+                if g_guardrail_count_batch is not None and i < len(g_guardrail_count_batch):
+                    g_guardrail_applied_count_i = float(g_guardrail_count_batch[i])
+                rec["ccm_m_dist_fro"] = ccm_m_dist_i
+                rec["ccm_b_norm"] = ccm_b_norm_i
+                rec["g_guardrail_applied_frac"] = g_guardrail_applied_frac_i
+                rec["g_guardrail_applied_count"] = g_guardrail_applied_count_i
                 delta_img = (p - x_before_np)
                 delta_roi = delta_img[roi_mask_np]
                 delta_abs_mean_roi = float(np.mean(np.abs(delta_roi))) if delta_roi.size > 0 else float("nan")
@@ -1545,6 +1799,20 @@ def main() -> int:
                 rec["delta_abs_mean_roi"] = delta_abs_mean_roi
                 rec["delta_l2_mean_roi"] = delta_l2_mean_roi
                 rec["changed_pixel_frac_roi_t001"] = changed_pixel_frac
+                rec["psnr_roi_ccm_only"] = psnr_roi_ccm_only_i
+                rec["psnr_roi_gain_final_minus_ccm_only"] = psnr_roi_gain_final_minus_ccm_only_i
+                rec["rg_abs_err_ccm_only"] = rg_abs_ccm_only
+                rec["rg_abs_err_ccm_only_valid"] = rg_abs_ccm_only_valid
+                rec["rg_abs_err_gain_final_minus_ccm_only"] = rg_abs_err_gain_final_minus_ccm_only_i
+                delta_small_abs_mean_roi = float("nan")
+                delta_small_l2_mean_roi = float("nan")
+                if d_small is not None:
+                    d_small_roi = d_small[roi_mask_np]
+                    if d_small_roi.size > 0:
+                        delta_small_abs_mean_roi = float(np.mean(np.abs(d_small_roi)))
+                        delta_small_l2_mean_roi = float(np.mean(d_small_roi * d_small_roi))
+                rec["delta_small_abs_mean_roi"] = delta_small_abs_mean_roi
+                rec["delta_small_l2_mean_roi"] = delta_small_l2_mean_roi
                 rows.append(rec)
 
                 all_psnr_full.append(float(psnr_full[i].item()))
@@ -1557,14 +1825,37 @@ def main() -> int:
                 all_delta_abs_mean_roi.append(delta_abs_mean_roi)
                 all_delta_l2_mean_roi.append(delta_l2_mean_roi)
                 all_changed_pixel_frac_roi_t001.append(changed_pixel_frac)
+                if np.isfinite(delta_small_abs_mean_roi):
+                    all_delta_small_abs_mean_roi.append(delta_small_abs_mean_roi)
+                if np.isfinite(delta_small_l2_mean_roi):
+                    all_delta_small_l2_mean_roi.append(delta_small_l2_mean_roi)
                 all_r_mean_err.append(r_err)
                 all_r_mean_abs_err.append(abs(r_err))
                 all_g_mean_err.append(g_err)
                 all_g_mean_abs_err.append(abs(g_err))
                 all_rg_signed.append(rg_signed)
                 all_rg_abs.append(rg_abs)
+                if np.isfinite(rg_abs_ccm_only):
+                    all_rg_abs_ccm_only.append(rg_abs_ccm_only)
+                if np.isfinite(rg_abs_ccm_only_valid):
+                    all_rg_abs_ccm_only_valid.append(rg_abs_ccm_only_valid)
+                if np.isfinite(psnr_roi_ccm_only_i):
+                    all_psnr_roi_ccm_only.append(psnr_roi_ccm_only_i)
+                if np.isfinite(psnr_roi_gain_final_minus_ccm_only_i):
+                    all_psnr_roi_gain_final_minus_ccm_only.append(psnr_roi_gain_final_minus_ccm_only_i)
+                if np.isfinite(rg_abs_err_gain_final_minus_ccm_only_i):
+                    all_rg_abs_err_gain_final_minus_ccm_only.append(rg_abs_err_gain_final_minus_ccm_only_i)
                 all_g_mean_gt.append(g_mean_gt)
+                all_g_mean_pred.append(g_mean_pred)
                 all_ratio_loss_eval.append(float(ratio_loss_value_eval))
+                if np.isfinite(ccm_m_dist_i):
+                    all_ccm_m_dist_fro.append(ccm_m_dist_i)
+                if np.isfinite(ccm_b_norm_i):
+                    all_ccm_b_norm.append(ccm_b_norm_i)
+                if np.isfinite(g_guardrail_applied_frac_i):
+                    all_g_guardrail_applied_frac.append(g_guardrail_applied_frac_i)
+                if np.isfinite(g_guardrail_applied_count_i):
+                    all_g_guardrail_applied_count.append(g_guardrail_applied_count_i)
             n_batches += 1
 
     pred_eval_arr = np.asarray(pred_eval_used, dtype=np.float32)
@@ -1583,9 +1874,10 @@ def main() -> int:
     psnr_delta_arr = np.asarray(all_psnr_roi_delta, dtype=np.float64)
     psnr_delta_arr = psnr_delta_arr[np.isfinite(psnr_delta_arr)]
 
+    summary_model_family = "no_correction" if inference_mode == "no_correction" else str(model_family)
     summary = {
         "npz": str(args.npz.resolve()),
-        "weights": str(args.weights.resolve()),
+        "weights": (None if args.weights is None else str(args.weights.resolve())),
         "device_used": str(device),
         "dtype_layout_range_enforced": True,
         "augment_disabled": True,
@@ -1635,6 +1927,11 @@ def main() -> int:
         "label_shuffle_farthest": label_sel.get("label_shuffle_farthest"),
         "strict_ref_mode": bool(args.strict_ref_mode),
         "max_batches_used": int(args.max_batches),
+        "model_family": str(summary_model_family),
+        "inference_mode": str(inference_mode),
+        "ccm_sm_scale": float(args.ccm_sm_scale),
+        "ccm_sb_scale": float(args.ccm_sb_scale),
+        "delta_small_scale": float(args.delta_small_scale),
         "model_output_mode": str(args.model_output_mode).strip().lower(),
         "raw_out_range_first_batch": first_raw_range,
         "ref_pool_path": ref_sel.get("ref_pool_path"),
@@ -1665,6 +1962,15 @@ def main() -> int:
         "label_pool_selected_mse_roi": label_sel.get("label_pool_selected_mse_roi", _stats(np.asarray([], dtype=np.float64))),
         "label_pool_tiebreaker": str(label_sel.get("label_pool_tiebreaker", "min_global_index")),
         "label_pool_tie_count": int(label_sel.get("label_pool_tie_count", 0)),
+        "channel_mapping": {
+            "r_channel_idx": r_channel_idx,
+            "g_channel_idx": g_channel_idx,
+            "mapping_desc": f"R=ch{r_channel_idx},G=ch{g_channel_idx}",
+        },
+        "rg_gate_and_floor": {
+            "rg_min_g": float(args.rg_min_g),
+            "rg_denom_floor": float(rg_denom_floor),
+        },
         "metrics": {
             "psnr_full": _stats(np.asarray(all_psnr_full, dtype=np.float64)),
             "psnr_roi_before": _stats(np.asarray(all_psnr_roi_before, dtype=np.float64)),
@@ -1687,6 +1993,8 @@ def main() -> int:
             "psnr_delta_median": float(np.percentile(psnr_delta_arr, 50)) if psnr_delta_arr.size > 0 else float("nan"),
             "delta_abs_mean_roi": _stats(np.asarray(all_delta_abs_mean_roi, dtype=np.float64)),
             "delta_l2_mean_roi": _stats(np.asarray(all_delta_l2_mean_roi, dtype=np.float64)),
+            "delta_small_abs_mean_roi": _stats(np.asarray(all_delta_small_abs_mean_roi, dtype=np.float64)),
+            "delta_small_l2_mean_roi": _stats(np.asarray(all_delta_small_l2_mean_roi, dtype=np.float64)),
             "changed_pixel_frac_roi_t001": _stats(np.asarray(all_changed_pixel_frac_roi_t001, dtype=np.float64)),
         },
         "roi_before_after_focus": {
@@ -1698,6 +2006,8 @@ def main() -> int:
             "ROI_MSE_delta": _stats(np.asarray(all_mse_roi_delta, dtype=np.float64), include_min=True),
             "delta_abs_mean_roi": _stats(np.asarray(all_delta_abs_mean_roi, dtype=np.float64)),
             "delta_l2_mean_roi": _stats(np.asarray(all_delta_l2_mean_roi, dtype=np.float64)),
+            "delta_small_abs_mean_roi": _stats(np.asarray(all_delta_small_abs_mean_roi, dtype=np.float64)),
+            "delta_small_l2_mean_roi": _stats(np.asarray(all_delta_small_l2_mean_roi, dtype=np.float64)),
         },
         "roi_color_error": {
             "R_mean_err": _stats(np.asarray(all_r_mean_err, dtype=np.float64)),
@@ -1719,12 +2029,52 @@ def main() -> int:
             "G_mean_gt_min": _stats(np.asarray(all_g_mean_gt, dtype=np.float64), include_min=True)["min"],
             "G_mean_gt_p50": _stats(np.asarray(all_g_mean_gt, dtype=np.float64), include_min=True)["p50"],
             "G_mean_gt_p95": _stats(np.asarray(all_g_mean_gt, dtype=np.float64), include_min=True)["p95"],
+            "G_mean_pred_min": _stats(np.asarray(all_g_mean_pred, dtype=np.float64), include_min=True)["min"],
+            "G_mean_pred_p50": _stats(np.asarray(all_g_mean_pred, dtype=np.float64), include_min=True)["p50"],
+            "G_mean_pred_p95": _stats(np.asarray(all_g_mean_pred, dtype=np.float64), include_min=True)["p95"],
             "rg_valid_fraction": float(len(all_rg_rel) / max(1, len(rows))),
             "RG_abs_err_mean_valid": _stats(np.asarray(all_rg_abs_valid, dtype=np.float64))["mean"],
+            "RG_abs_err_p50_valid": _stats(np.asarray(all_rg_abs_valid, dtype=np.float64))["p50"],
             "RG_abs_err_p95_valid": _stats(np.asarray(all_rg_abs_valid, dtype=np.float64))["p95"],
+            "g_pred_lt_0p02_count": int(np.sum(np.asarray(all_g_mean_pred, dtype=np.float64) < 0.02)),
+            "g_pred_lt_0p02_fraction": float(np.mean(np.asarray(all_g_mean_pred, dtype=np.float64) < 0.02)) if len(all_g_mean_pred) > 0 else float("nan"),
+            "g_pred_lt_0p01_count": int(np.sum(np.asarray(all_g_mean_pred, dtype=np.float64) < 0.01)),
+            "g_pred_lt_0p01_fraction": float(np.mean(np.asarray(all_g_mean_pred, dtype=np.float64) < 0.01)) if len(all_g_mean_pred) > 0 else float("nan"),
+            "g_pred_lt_0p005_count": int(np.sum(np.asarray(all_g_mean_pred, dtype=np.float64) < 0.005)),
+            "g_pred_lt_0p005_fraction": float(np.mean(np.asarray(all_g_mean_pred, dtype=np.float64) < 0.005)) if len(all_g_mean_pred) > 0 else float("nan"),
         },
         "ratio_debug": ratio_debug,
         "ratio_loss_value_eval": _quantile_stats(np.asarray(all_ratio_loss_eval, dtype=np.float64)),
+        "ccm_stats": {
+            "m_dist_fro": _stats(np.asarray(all_ccm_m_dist_fro, dtype=np.float64)),
+            "b_norm": _stats(np.asarray(all_ccm_b_norm, dtype=np.float64)),
+        },
+        "ccm_branch_effectiveness": {
+            "enabled": bool(len(all_psnr_roi_ccm_only) > 0),
+            "psnr_roi_ccm_only": _stats(np.asarray(all_psnr_roi_ccm_only, dtype=np.float64)),
+            "psnr_roi_final": _stats(np.asarray(all_psnr_roi, dtype=np.float64)),
+            "psnr_roi_gain_final_minus_ccm_only": _stats(np.asarray(all_psnr_roi_gain_final_minus_ccm_only, dtype=np.float64)),
+            "rg_abs_err_ccm_only": _stats(np.asarray(all_rg_abs_ccm_only, dtype=np.float64)),
+            "rg_abs_err_p50_ccm_only": _stats(np.asarray(all_rg_abs_ccm_only_valid, dtype=np.float64)).get("p50", float("nan")),
+            "rg_abs_err_p95_ccm_only": _stats(np.asarray(all_rg_abs_ccm_only_valid, dtype=np.float64)).get("p95", float("nan")),
+            "rg_abs_err_p50_final": _stats(np.asarray(all_rg_abs_valid, dtype=np.float64)).get("p50", float("nan")),
+            "rg_abs_err_p95_final": _stats(np.asarray(all_rg_abs_valid, dtype=np.float64)).get("p95", float("nan")),
+            # Positive means final has lower RG abs error than ccm_only.
+            "rg_abs_err_p95_gain_final_minus_ccm_only": float(
+                _stats(np.asarray(all_rg_abs_ccm_only_valid, dtype=np.float64)).get("p95", float("nan"))
+                - _stats(np.asarray(all_rg_abs_valid, dtype=np.float64)).get("p95", float("nan"))
+            ),
+            "rg_abs_err_gain_final_minus_ccm_only": _stats(np.asarray(all_rg_abs_err_gain_final_minus_ccm_only, dtype=np.float64)),
+            "gain_sign_note": "Positive gain means final improves over ccm_only.",
+        },
+        "ccm_guardrail": {
+            "enabled_in_model": bool(model_family == "ccm_smallres_v2"),
+            "g_guardrail_floor": float(args.g_guardrail_floor),
+            "g_guardrail_drop_max": float(args.g_guardrail_drop_max),
+            "g_guardrail_enabled_flag": bool(args.g_guardrail_enabled),
+            "g_guardrail_applied_frac": _stats(np.asarray(all_g_guardrail_applied_frac, dtype=np.float64)),
+            "g_guardrail_applied_count": _stats(np.asarray(all_g_guardrail_applied_count, dtype=np.float64)),
+        },
         "gt_retrieval": gt_retrieval,
     }
     if isinstance(summary["ratio_debug"], dict) and isinstance(summary["ratio_debug"].get("zero_error_sanity"), dict):
@@ -1739,6 +2089,8 @@ def main() -> int:
     summary["psnr_delta_median"] = summary["do_no_harm"]["psnr_delta_median"]
     summary["delta_abs_mean_roi"] = summary["do_no_harm"]["delta_abs_mean_roi"]
     summary["delta_l2_mean_roi"] = summary["do_no_harm"]["delta_l2_mean_roi"]
+    summary["delta_small_abs_mean_roi"] = summary["do_no_harm"]["delta_small_abs_mean_roi"]
+    summary["delta_small_l2_mean_roi"] = summary["do_no_harm"]["delta_small_l2_mean_roi"]
 
     summary_path = out_dir / "roi_metrics_summary.json"
     rows_path = out_dir / "roi_metrics_per_sample.csv"

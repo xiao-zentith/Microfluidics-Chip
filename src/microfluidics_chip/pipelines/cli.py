@@ -224,6 +224,15 @@ def train_stage2_command(
     lambda_ratio: Optional[float] = typer.Option(None, "--lambda-ratio", help="Pseudo-ratio loss weight"),
     lambda_logratio: Optional[float] = typer.Option(None, "--lambda-logratio", help="Log-ratio loss weight"),
     lambda_delta: float = typer.Option(0.0, "--lambda-delta", help="Residual delta regularization weight"),
+    lambda_ccm_reg: float = typer.Option(0.0, "--lambda-ccm-reg", help="CCM regularization weight"),
+    ccm_reg_alpha_b: float = typer.Option(1.0, "--ccm-reg-alpha-b", help="CCM regularization alpha on bias term"),
+    model_family: str = typer.Option("ref_unet", "--model-family", help="Model family: ref_unet|ccm_affine_v1|ccm_smallres_v1|ccm_smallres_v2"),
+    ccm_sm_scale: float = typer.Option(0.1, "--ccm-sm-scale", help="CCM matrix delta scale"),
+    ccm_sb_scale: float = typer.Option(0.05, "--ccm-sb-scale", help="CCM bias delta scale"),
+    delta_small_scale: float = typer.Option(0.10, "--delta-small-scale", help="ccm_smallres_v1 residual amplitude scale"),
+    g_guardrail_floor: float = typer.Option(0.02, "--g-guardrail-floor", help="ccm_smallres_v2 G-channel guardrail floor"),
+    g_guardrail_drop_max: float = typer.Option(0.05, "--g-guardrail-drop-max", help="ccm_smallres_v2 max allowed G drop vs pred_ccm"),
+    g_guardrail_enabled: bool = typer.Option(True, "--g-guardrail-enabled/--no-g-guardrail-enabled", help="Enable ccm_smallres_v2 G guardrail"),
     model_output_mode: str = typer.Option("direct", "--model-output-mode", help="Model output mode: direct|residual"),
     ratio_eps: float = typer.Option(1e-4, "--ratio-eps", help="Ratio epsilon"),
     ratio_weight_mode: str = typer.Option("none", "--ratio-weight-mode", help="Ratio weight mode"),
@@ -347,6 +356,24 @@ def train_stage2_command(
         cmd.extend(["--lambda-logratio", str(float(lambda_logratio))])
     if ctx.get_parameter_source("lambda_delta") == ParameterSource.COMMANDLINE:
         cmd.extend(["--lambda-delta", str(float(lambda_delta))])
+    if ctx.get_parameter_source("lambda_ccm_reg") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--lambda-ccm-reg", str(float(lambda_ccm_reg))])
+    if ctx.get_parameter_source("ccm_reg_alpha_b") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--ccm-reg-alpha-b", str(float(ccm_reg_alpha_b))])
+    if ctx.get_parameter_source("model_family") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--model-family", str(model_family)])
+    if ctx.get_parameter_source("ccm_sm_scale") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--ccm-sm-scale", str(float(ccm_sm_scale))])
+    if ctx.get_parameter_source("ccm_sb_scale") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--ccm-sb-scale", str(float(ccm_sb_scale))])
+    if ctx.get_parameter_source("delta_small_scale") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--delta-small-scale", str(float(delta_small_scale))])
+    if ctx.get_parameter_source("g_guardrail_floor") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--g-guardrail-floor", str(float(g_guardrail_floor))])
+    if ctx.get_parameter_source("g_guardrail_drop_max") == ParameterSource.COMMANDLINE:
+        cmd.extend(["--g-guardrail-drop-max", str(float(g_guardrail_drop_max))])
+    if ctx.get_parameter_source("g_guardrail_enabled") == ParameterSource.COMMANDLINE:
+        cmd.append("--g-guardrail-enabled" if g_guardrail_enabled else "--no-g-guardrail-enabled")
     if ctx.get_parameter_source("model_output_mode") == ParameterSource.COMMANDLINE:
         cmd.extend(["--model-output-mode", str(model_output_mode)])
     cmd.append("--gate-before-train" if gate_before_train else "--no-gate-before-train")

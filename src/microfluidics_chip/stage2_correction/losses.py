@@ -347,6 +347,8 @@ class Stage2CompositeLoss(nn.Module):
         lambda_logratio: float = 0.0,
         lambda_rgmean: float = 0.0,
         lambda_delta: float = 0.0,
+        lambda_ccm_reg: float = 0.0,
+        ccm_reg_alpha_b: float = 1.0,
         ratio_eps: float = 1e-4,
         ratio_weight_mode: str = "none",
         ratio_gamma: float = 1.0,
@@ -367,6 +369,8 @@ class Stage2CompositeLoss(nn.Module):
         self.lambda_logratio = float(lambda_logratio)
         self.lambda_rgmean = float(lambda_rgmean)
         self.lambda_delta = float(lambda_delta)
+        self.lambda_ccm_reg = float(lambda_ccm_reg)
+        self.ccm_reg_alpha_b = float(ccm_reg_alpha_b)
         self.ratio_eps = float(ratio_eps)
         self.ratio_weight_mode = str(ratio_weight_mode)
         self.ratio_gamma = float(ratio_gamma)
@@ -409,6 +413,7 @@ class Stage2CompositeLoss(nn.Module):
         pred: torch.Tensor,
         target: torch.Tensor,
         delta: Optional[torch.Tensor] = None,
+        aux: Optional[Dict[str, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         _ensure_bchw_pair(pred, target)
         h, w = int(pred.shape[-2]), int(pred.shape[-1])
@@ -488,7 +493,31 @@ class Stage2CompositeLoss(nn.Module):
             else:
                 l_delta = torch.mean(delta2)
         weighted_delta = self.lambda_delta * l_delta
-        total = l_mse + weighted_cos + weighted_ratio + weighted_logratio + weighted_rgmean + weighted_delta
+
+        l_ccm_reg = zero
+        if aux is not None and self.lambda_ccm_reg > 0.0:
+            m = aux.get("ccm_m", None)
+            b = aux.get("ccm_b", None)
+            if isinstance(m, torch.Tensor) and isinstance(b, torch.Tensor):
+                if m.ndim != 3 or tuple(m.shape[1:]) != (3, 3):
+                    raise ValueError(f"aux['ccm_m'] must be (B,3,3), got {tuple(m.shape)}")
+                if b.ndim != 2 or int(b.shape[1]) != 3:
+                    raise ValueError(f"aux['ccm_b'] must be (B,3), got {tuple(b.shape)}")
+                eye = torch.eye(3, device=m.device, dtype=m.dtype).unsqueeze(0).expand(m.shape[0], 3, 3)
+                m_dist2 = torch.sum((m - eye) ** 2, dim=(1, 2))
+                b_dist2 = torch.sum(b * b, dim=1)
+                l_ccm_reg = torch.mean(m_dist2 + float(self.ccm_reg_alpha_b) * b_dist2)
+        weighted_ccm_reg = self.lambda_ccm_reg * l_ccm_reg
+
+        total = (
+            l_mse
+            + weighted_cos
+            + weighted_ratio
+            + weighted_logratio
+            + weighted_rgmean
+            + weighted_delta
+            + weighted_ccm_reg
+        )
 
         ratio_mask_code = {"full": 0.0, "roi": 1.0, "brightness": 2.0}[self.ratio_mask_effective]
 
@@ -499,11 +528,13 @@ class Stage2CompositeLoss(nn.Module):
             "logratio": l_logratio.detach(),
             "rgmean": l_rgmean.detach(),
             "delta": l_delta.detach(),
+            "ccm_reg": l_ccm_reg.detach(),
             "weighted_cos": weighted_cos.detach(),
             "weighted_pseudoratio": weighted_ratio.detach(),
             "weighted_logratio": weighted_logratio.detach(),
             "weighted_rgmean": weighted_rgmean.detach(),
             "weighted_delta": weighted_delta.detach(),
+            "weighted_ccm_reg": weighted_ccm_reg.detach(),
             "ratio_valid_fraction": ratio_valid_fraction.detach(),
             "logratio_valid_fraction": logratio_valid_fraction.detach(),
             "rgmean_valid_fraction": rgmean_valid_fraction.detach(),

@@ -31,6 +31,7 @@ LOSS_COMPONENT_KEYS = (
     "logratio",
     "rgmean",
     "delta",
+    "ccm_reg",
     "ratio_valid_fraction",
     "logratio_valid_fraction",
     "rgmean_valid_fraction",
@@ -129,6 +130,70 @@ def calculate_psnr_batch(img1: torch.Tensor, img2: torch.Tensor) -> torch.Tensor
     return psnr
 
 
+def _forward_stage2_output(
+    model: torch.nn.Module,
+    signal: torch.Tensor,
+    ref: torch.Tensor,
+    *,
+    model_output_mode: str,
+    context: str,
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any], Optional[Dict[str, torch.Tensor]]]:
+    """
+    Unified forward path for UNet/CCM families.
+    - UNet branch: model returns raw tensor -> decode_stage2_output
+    - CCM-like branch: model returns (pred, aux)
+      If aux contains "delta_small", use it as delta for lambda_delta routing.
+    """
+    model_out = model(signal, ref)
+    aux: Optional[Dict[str, torch.Tensor]] = None
+
+    if isinstance(model_out, tuple):
+        if len(model_out) < 1:
+            raise ValueError("Model tuple output must contain at least prediction tensor.")
+        pred = model_out[0]
+        if not isinstance(pred, torch.Tensor):
+            raise ValueError(f"Model tuple output[0] must be tensor, got {type(pred)}")
+        pred = torch.clamp(pred, 0.0, 1.0)
+        if len(model_out) >= 2 and isinstance(model_out[1], dict):
+            aux = model_out[1]
+        delta = pred - signal
+        if isinstance(aux, dict) and isinstance(aux.get("delta_small"), torch.Tensor):
+            d_small = aux.get("delta_small")
+            if d_small is not None:
+                if d_small.ndim != 4 or d_small.shape != pred.shape:
+                    raise ValueError(
+                        f"aux['delta_small'] must be BCHW and match pred shape, got {tuple(d_small.shape)} vs {tuple(pred.shape)}"
+                    )
+                delta = d_small
+        dbg = {
+            "mode": "tuple_model",
+            "raw": {
+                "min": float(pred.min().item()),
+                "max": float(pred.max().item()),
+                "mean": float(pred.mean().item()),
+            },
+            "pred": {
+                "min": float(pred.min().item()),
+                "max": float(pred.max().item()),
+                "mean": float(pred.mean().item()),
+            },
+            "delta_abs_mean": float(torch.mean(torch.abs(delta)).item()),
+            "delta_l2_mean": float(torch.mean(delta * delta).item()),
+        }
+        return pred, delta, dbg, aux
+
+    if not isinstance(model_out, torch.Tensor):
+        raise ValueError(f"Unsupported model output type: {type(model_out)}")
+    pred, delta, dbg = decode_stage2_output(
+        raw_out=model_out,
+        signal_in=signal,
+        mode=str(model_output_mode),
+        check_sigmoid=True,
+        context=context,
+    )
+    return pred, delta, dbg, aux
+
+
 # ==================== 训练引擎 ====================
 
 def train_one_epoch(
@@ -162,12 +227,11 @@ def train_one_epoch(
         signal, ref, gt = signal.to(device), ref.to(device), gt.to(device)
         
         optimizer.zero_grad()
-        raw_output = model(signal, ref)
-        output, delta, decode_dbg = decode_stage2_output(
-            raw_out=raw_output,
-            signal_in=signal,
-            mode=str(model_output_mode),
-            check_sigmoid=True,
+        output, delta, decode_dbg, aux = _forward_stage2_output(
+            model=model,
+            signal=signal,
+            ref=ref,
+            model_output_mode=str(model_output_mode),
             context=f"train/epoch_{int(epoch)}",
         )
         if first_batch:
@@ -181,7 +245,7 @@ def train_one_epoch(
             first_batch = False
         
         # 计算损失（兼容 legacy/composite 输出）
-        loss_out = criterion(output, gt, delta=delta)
+        loss_out = criterion(output, gt, delta=delta, aux=aux)
         loss, comp = _parse_loss_output(loss_out, pred=output, target=gt)
         
         loss.backward()
@@ -196,6 +260,7 @@ def train_one_epoch(
             mse=f"{float(comp['mse'].item()):.4f}",
             ratio=f"{float(comp['pseudoratio'].item()):.4f}",
             delta=f"{float(comp['delta'].item()):.4f}",
+            ccm=f"{float(comp['ccm_reg'].item()):.4f}",
         )
     
     count = len(loader)
@@ -236,12 +301,11 @@ def evaluate(
         first_batch = True
         for signal, ref, gt in loader:
             signal, ref, gt = signal.to(device), ref.to(device), gt.to(device)
-            raw_output = model(signal, ref)
-            output, delta, decode_dbg = decode_stage2_output(
-                raw_out=raw_output,
-                signal_in=signal,
-                mode=str(model_output_mode),
-                check_sigmoid=True,
+            output, delta, decode_dbg, aux = _forward_stage2_output(
+                model=model,
+                signal=signal,
+                ref=ref,
+                model_output_mode=str(model_output_mode),
                 context="eval",
             )
             if first_batch:
@@ -252,7 +316,7 @@ def evaluate(
                     float(decode_dbg["raw"]["max"]),
                 )
                 first_batch = False
-            loss_out = criterion(output, gt, delta=delta)
+            loss_out = criterion(output, gt, delta=delta, aux=aux)
             loss, comp = _parse_loss_output(loss_out, pred=output, target=gt)
             
             val_loss += loss.item()
@@ -318,12 +382,11 @@ def visualize_results(
     ref_in = ref.unsqueeze(0).to(device)
     
     with torch.no_grad():
-        raw_output = model(signal_in, ref_in)
-        output, _, decode_dbg = decode_stage2_output(
-            raw_out=raw_output,
-            signal_in=signal_in,
-            mode=str(model_output_mode),
-            check_sigmoid=True,
+        output, _, decode_dbg, _ = _forward_stage2_output(
+            model=model,
+            signal=signal_in,
+            ref=ref_in,
+            model_output_mode=str(model_output_mode),
             context=f"visualize/epoch_{int(epoch)}",
         )
     logger.info(
@@ -438,12 +501,15 @@ def plot_training_curves(history: dict, save_dir: Path):
     train_ratio = history.get('train_loss_pseudoratio', [])
     train_logratio = history.get('train_loss_logratio', [])
     train_delta = history.get('train_loss_delta', [])
+    train_ccm = history.get('train_loss_ccm_reg', [])
     if len(train_ratio) == n_epochs:
         axes[1, 0].plot(range(1, len(train_ratio) + 1), train_ratio, 'g-', label='PseudoRatio', linewidth=1.5)
     if len(train_logratio) == n_epochs:
         axes[1, 0].plot(range(1, len(train_logratio) + 1), train_logratio, 'm-', label='LogRatio', linewidth=1.5)
     if len(train_delta) == n_epochs:
         axes[1, 0].plot(range(1, len(train_delta) + 1), train_delta, 'c-', label='Delta', linewidth=1.5)
+    if len(train_ccm) == n_epochs:
+        axes[1, 0].plot(range(1, len(train_ccm) + 1), train_ccm, 'k-', label='CCM-Reg', linewidth=1.5)
     axes[1, 0].set_xlabel('Epoch', fontsize=12)
     axes[1, 0].set_ylabel('Loss', fontsize=12)
     axes[1, 0].set_title('Training Loss Components', fontsize=14, fontweight='bold')
@@ -522,6 +588,7 @@ def train_model(
         'train_loss_logratio': [],
         'train_loss_rgmean': [],
         'train_loss_delta': [],
+        'train_loss_ccm_reg': [],
         'train_ratio_valid_fraction': [],
         'train_logratio_valid_fraction': [],
         'train_rgmean_valid_fraction': [],
@@ -532,6 +599,7 @@ def train_model(
         'val_loss_logratio': [],
         'val_loss_rgmean': [],
         'val_loss_delta': [],
+        'val_loss_ccm_reg': [],
         'val_ratio_valid_fraction': [],
         'val_logratio_valid_fraction': [],
         'val_rgmean_valid_fraction': [],
@@ -587,6 +655,7 @@ def train_model(
             history['train_loss_logratio'].append(float(t_comp['logratio']))
             history['train_loss_rgmean'].append(float(t_comp['rgmean']))
             history['train_loss_delta'].append(float(t_comp['delta']))
+            history['train_loss_ccm_reg'].append(float(t_comp['ccm_reg']))
             history['train_ratio_valid_fraction'].append(float(t_comp['ratio_valid_fraction']))
             history['train_logratio_valid_fraction'].append(float(t_comp['logratio_valid_fraction']))
             history['train_rgmean_valid_fraction'].append(float(t_comp['rgmean_valid_fraction']))
@@ -597,6 +666,7 @@ def train_model(
             history['val_loss_logratio'].append(float(v_comp['logratio']))
             history['val_loss_rgmean'].append(float(v_comp['rgmean']))
             history['val_loss_delta'].append(float(v_comp['delta']))
+            history['val_loss_ccm_reg'].append(float(v_comp['ccm_reg']))
             history['val_ratio_valid_fraction'].append(float(v_comp['ratio_valid_fraction']))
             history['val_logratio_valid_fraction'].append(float(v_comp['logratio_valid_fraction']))
             history['val_rgmean_valid_fraction'].append(float(v_comp['rgmean_valid_fraction']))
@@ -647,9 +717,9 @@ def train_model(
             # Log
             logger.info(
                 "Epoch %d/%d - Train Loss: %.4f | Train comp[mse/cos/ratio/logratio]=%.4f/%.4f/%.4f/%.4f | "
-                "Train comp[rgmean/delta]=%.4f/%.4f | Train valid[r/l/rgm]=%.3f/%.3f/%.3f | "
+                "Train comp[rgmean/delta/ccm]=%.4f/%.4f/%.4f | Train valid[r/l/rgm]=%.3f/%.3f/%.3f | "
                 "Val Loss: %.4f | Val comp[mse/cos/ratio/logratio]=%.4f/%.4f/%.4f/%.4f | "
-                "Val comp[rgmean/delta]=%.4f/%.4f | Val valid[r/l/rgm]=%.3f/%.3f/%.3f | "
+                "Val comp[rgmean/delta/ccm]=%.4f/%.4f/%.4f | Val valid[r/l/rgm]=%.3f/%.3f/%.3f | "
                 "Val PSNR(full): %.2f dB | Val PSNR(ROI): %.2f dB | "
                 "Scheduler metric: %.2f | Scheduler bad_epochs/patience: %d/%d | "
                 "Best ROI-PSNR so far: %.2f dB | LR before/after: %.2e -> %.2e | LR changed: %s",
@@ -662,6 +732,7 @@ def train_model(
                 float(t_comp["logratio"]),
                 float(t_comp["rgmean"]),
                 float(t_comp["delta"]),
+                float(t_comp["ccm_reg"]),
                 float(t_comp["ratio_valid_fraction"]),
                 float(t_comp["logratio_valid_fraction"]),
                 float(t_comp["rgmean_valid_fraction"]),
@@ -672,6 +743,7 @@ def train_model(
                 float(v_comp["logratio"]),
                 float(v_comp["rgmean"]),
                 float(v_comp["delta"]),
+                float(v_comp["ccm_reg"]),
                 float(v_comp["ratio_valid_fraction"]),
                 float(v_comp["logratio_valid_fraction"]),
                 float(v_comp["rgmean_valid_fraction"]),

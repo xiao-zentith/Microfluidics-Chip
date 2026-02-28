@@ -242,3 +242,35 @@ def test_roi_mean_ratio_zero_when_pred_equals_gt():
     assert abs(float(comp["rgmean"])) < 1e-12
     assert abs(float(comp["weighted_rgmean"])) < 1e-12
     assert abs(float(total)) < 1e-12
+
+
+def test_ccm_reg_is_zero_for_identity_and_positive_otherwise():
+    torch.manual_seed(19)
+    pred = torch.rand(2, 3, 12, 12)
+    gt = torch.rand(2, 3, 12, 12)
+    eye = torch.eye(3, dtype=pred.dtype).unsqueeze(0).expand(pred.shape[0], 3, 3).clone()
+    b0 = torch.zeros((pred.shape[0], 3), dtype=pred.dtype)
+
+    loss_fn = Stage2CompositeLoss(
+        lambda_cos=0.0,
+        lambda_ratio=0.0,
+        lambda_logratio=0.0,
+        lambda_rgmean=0.0,
+        lambda_delta=0.0,
+        lambda_ccm_reg=1.0,
+        ccm_reg_alpha_b=1.0,
+        use_roi_mask=False,
+    )
+
+    total_id, comp_id = loss_fn(pred, gt, aux={"ccm_m": eye, "ccm_b": b0})
+    assert abs(float(comp_id["ccm_reg"])) < 1e-12
+    assert abs(float(comp_id["weighted_ccm_reg"])) < 1e-12
+
+    m_bad = eye.clone()
+    m_bad[:, 0, 0] += 0.2
+    b_bad = b0.clone()
+    b_bad[:, 1] = 0.1
+    total_bad, comp_bad = loss_fn(pred, gt, aux={"ccm_m": m_bad, "ccm_b": b_bad})
+    assert float(comp_bad["ccm_reg"]) > 0.0
+    assert float(comp_bad["weighted_ccm_reg"]) > 0.0
+    assert float(total_bad) > float(total_id)

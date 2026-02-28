@@ -27,6 +27,9 @@ from rich.console import Console
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 from microfluidics_chip.stage2_correction.models.dual_stream_unet import RefGuidedUNet
+from microfluidics_chip.stage2_correction.models.ccm_affine_v1 import CCMAffineV1
+from microfluidics_chip.stage2_correction.models.ccm_smallres_v1 import CCMSmallResV1
+from microfluidics_chip.stage2_correction.models.ccm_smallres_v2 import CCMSmallResV2
 from microfluidics_chip.stage2_correction.losses import Stage2CompositeLoss, resolve_ratio_mask_effective
 from microfluidics_chip.stage2_correction.dataset import MicrofluidicDataset
 from microfluidics_chip.stage2_correction.trainer import train_model
@@ -115,12 +118,36 @@ def _normalize_float01(arr: np.ndarray) -> np.ndarray:
     return np.clip(x, 0.0, 1.0).astype(np.float32, copy=False)
 
 
+def _bgr3_to_rgb3_batch(x: np.ndarray) -> np.ndarray:
+    """Convert (N,H,W,3) BGR batch to RGB batch."""
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim != 4 or int(arr.shape[-1]) != 3:
+        raise ValueError(f"Expected (N,H,W,3), got {arr.shape}")
+    return arr[:, :, :, ::-1].copy()
+
+
+def _bgr9_to_rgb9_stack_batch(x: np.ndarray) -> np.ndarray:
+    """Convert (N,H,W,9) [blank/ref2/ref1 in BGR] to RGB-per-slice stack."""
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim != 4 or int(arr.shape[-1]) != 9:
+        raise ValueError(f"Expected (N,H,W,9), got {arr.shape}")
+    return np.concatenate(
+        [
+            arr[:, :, :, 2::-1],   # blank: BGR->RGB
+            arr[:, :, :, 5:2:-1],  # ref2:  BGR->RGB
+            arr[:, :, :, 8:5:-1],  # ref1:  BGR->RGB
+        ],
+        axis=3,
+    ).copy()
+
+
 def _identity_near_zero_count(npz_path: Path, thr: float = 1e-6) -> int:
     payload = np.load(npz_path.resolve(), allow_pickle=True)
     if "target_in" not in payload.files or "labels" not in payload.files:
         return -1
-    x = _normalize_float01(payload["target_in"])
-    y = _normalize_float01(payload["labels"])
+    # Keep audit counters in the same RGB semantics as training/eval code paths.
+    x = _bgr3_to_rgb3_batch(_normalize_float01(payload["target_in"]))
+    y = _bgr3_to_rgb3_batch(_normalize_float01(payload["labels"]))
     if x.shape != y.shape or x.ndim != 4:
         return -1
     diff = np.abs(x - y)
@@ -250,6 +277,86 @@ def _scale_tag(v: float) -> str:
     return s.replace("-", "m").replace(".", "p")
 
 
+def _build_stage2_model(
+    *,
+    model_family: str,
+    signal_channels: int = 3,
+    ref_channels: int = 9,
+    out_channels: int = 3,
+    ccm_sm_scale: float = 0.1,
+    ccm_sb_scale: float = 0.05,
+    delta_small_scale: float = 0.10,
+    g_guardrail_floor: float = 0.02,
+    g_guardrail_drop_max: float = 0.05,
+    g_guardrail_enabled: bool = True,
+) -> torch.nn.Module:
+    fam = str(model_family).strip().lower()
+    if fam == "ref_unet":
+        return RefGuidedUNet(
+            signal_channels=int(signal_channels),
+            ref_channels=int(ref_channels),
+            out_channels=int(out_channels),
+            features=[64, 128, 256, 512],
+        )
+    if fam == "ccm_affine_v1":
+        return CCMAffineV1(
+            signal_channels=int(signal_channels),
+            ref_channels=int(ref_channels),
+            out_channels=int(out_channels),
+            sm_scale=float(ccm_sm_scale),
+            sb_scale=float(ccm_sb_scale),
+        )
+    if fam == "ccm_smallres_v1":
+        return CCMSmallResV1(
+            signal_channels=int(signal_channels),
+            ref_channels=int(ref_channels),
+            out_channels=int(out_channels),
+            sm_scale=float(ccm_sm_scale),
+            sb_scale=float(ccm_sb_scale),
+            delta_small_scale=float(delta_small_scale),
+        )
+    if fam == "ccm_smallres_v2":
+        return CCMSmallResV2(
+            signal_channels=int(signal_channels),
+            ref_channels=int(ref_channels),
+            out_channels=int(out_channels),
+            sm_scale=float(ccm_sm_scale),
+            sb_scale=float(ccm_sb_scale),
+            delta_small_scale=float(delta_small_scale),
+            g_guardrail_floor=float(g_guardrail_floor),
+            g_guardrail_drop_max=float(g_guardrail_drop_max),
+            g_guardrail_enabled=bool(g_guardrail_enabled),
+        )
+    raise ValueError(f"Unsupported model_family: {model_family}")
+
+
+def _forward_eval_pred(
+    *,
+    model: torch.nn.Module,
+    signal: torch.Tensor,
+    ref: torch.Tensor,
+    model_family: str,
+    model_output_mode: str,
+    context: str,
+) -> torch.Tensor:
+    out = model(signal, ref)
+    if str(model_family).strip().lower() in ("ccm_affine_v1", "ccm_smallres_v1", "ccm_smallres_v2"):
+        if not isinstance(out, tuple) or len(out) < 1:
+            raise RuntimeError(f"{model_family} must return (pred, aux)")
+        pred = out[0]
+        if not isinstance(pred, torch.Tensor):
+            raise RuntimeError(f"{model_family} pred must be tensor, got {type(pred)}")
+        return torch.clamp(pred, 0.0, 1.0)
+    pred, _, _ = decode_stage2_output(
+        raw_out=out,
+        signal_in=signal,
+        mode=str(model_output_mode),
+        check_sigmoid=True,
+        context=context,
+    )
+    return pred
+
+
 class PeriodicAuditRunner:
     def __init__(
         self,
@@ -293,6 +400,13 @@ class PeriodicAuditRunner:
         audit_pool_as_warn: bool,
         audit_signal_zero_min_drop_db: float,
         model_output_mode: str,
+        model_family: str,
+        ccm_sm_scale: float,
+        ccm_sb_scale: float,
+        delta_small_scale: float,
+        g_guardrail_floor: float,
+        g_guardrail_drop_max: float,
+        g_guardrail_enabled: bool,
     ) -> None:
         self.output_dir = output_dir.resolve()
         self.eval_script = eval_script.resolve()
@@ -333,6 +447,13 @@ class PeriodicAuditRunner:
         self.audit_pool_as_warn = bool(audit_pool_as_warn)
         self.audit_signal_zero_min_drop_db = float(audit_signal_zero_min_drop_db)
         self.model_output_mode = str(model_output_mode).strip().lower()
+        self.model_family = str(model_family).strip().lower()
+        self.ccm_sm_scale = float(ccm_sm_scale)
+        self.ccm_sb_scale = float(ccm_sb_scale)
+        self.delta_small_scale = float(delta_small_scale)
+        self.g_guardrail_floor = float(g_guardrail_floor)
+        self.g_guardrail_drop_max = float(g_guardrail_drop_max)
+        self.g_guardrail_enabled = bool(g_guardrail_enabled)
 
         self.audit_eval_dir = self.output_dir / "audit_eval"
         self.audit_ckpt_dir = self.output_dir / "audit_checkpoints"
@@ -350,9 +471,10 @@ class PeriodicAuditRunner:
         self.audit_debug_dir.mkdir(parents=True, exist_ok=True)
 
         val_payload = np.load(self.val_npz, allow_pickle=True)
-        self.val_signal = _normalize_float01(val_payload["target_in"])
-        self.val_ref = _normalize_float01(val_payload["ref_in"])
-        self.val_gt = _normalize_float01(val_payload["labels"])
+        # NPZ stores cv2-native BGR channels; audit sentinel runs in RGB space.
+        self.val_signal = _bgr3_to_rgb3_batch(_normalize_float01(val_payload["target_in"]))
+        self.val_ref = _bgr9_to_rgb9_stack_batch(_normalize_float01(val_payload["ref_in"]))
+        self.val_gt = _bgr3_to_rgb3_batch(_normalize_float01(val_payload["labels"]))
         if self.val_signal.shape != self.val_gt.shape:
             raise RuntimeError(f"val target/labels mismatch for sentinel: {self.val_signal.shape} vs {self.val_gt.shape}")
         if self.val_ref.shape[0] != self.val_signal.shape[0] or self.val_ref.shape[3] != 9:
@@ -454,7 +576,20 @@ class PeriodicAuditRunner:
             str(int(self.audit_max_batches)),
             "--model-output-mode",
             str(self.model_output_mode),
+            "--model-family",
+            str(self.model_family),
+            "--ccm-sm-scale",
+            str(float(self.ccm_sm_scale)),
+            "--ccm-sb-scale",
+            str(float(self.ccm_sb_scale)),
+            "--delta-small-scale",
+            str(float(self.delta_small_scale)),
+            "--g-guardrail-floor",
+            str(float(self.g_guardrail_floor)),
+            "--g-guardrail-drop-max",
+            str(float(self.g_guardrail_drop_max)),
         ]
+        cmd.append("--g-guardrail-enabled" if bool(self.g_guardrail_enabled) else "--no-g-guardrail-enabled")
         if bool(label_shuffle):
             cmd.append("--label-shuffle")
             cmd.extend(["--label-shuffle-mode", str(label_shuffle_mode)])
@@ -635,11 +770,17 @@ class PeriodicAuditRunner:
             return
         dev_str = self._eval_device_arg()
         dev = torch.device(dev_str if (dev_str != "cuda" or torch.cuda.is_available()) else "cpu")
-        model = RefGuidedUNet(
+        model = _build_stage2_model(
+            model_family=str(self.model_family),
             signal_channels=3,
             ref_channels=9,
             out_channels=3,
-            features=[64, 128, 256, 512],
+            ccm_sm_scale=float(self.ccm_sm_scale),
+            ccm_sb_scale=float(self.ccm_sb_scale),
+            delta_small_scale=float(self.delta_small_scale),
+            g_guardrail_floor=float(self.g_guardrail_floor),
+            g_guardrail_drop_max=float(self.g_guardrail_drop_max),
+            g_guardrail_enabled=bool(self.g_guardrail_enabled),
         ).to(dev)
         model.load_state_dict(torch.load(weights_path.resolve(), map_location=dev))
         model.eval()
@@ -648,12 +789,12 @@ class PeriodicAuditRunner:
         x = torch.from_numpy(self.val_signal[idx]).permute(0, 3, 1, 2).float().to(dev)
         r = torch.from_numpy(self.val_ref[idx]).permute(0, 3, 1, 2).float().to(dev)
         with torch.no_grad():
-            raw = model(x, r)
-            pred, _, _ = decode_stage2_output(
-                raw_out=raw,
-                signal_in=x,
-                mode=str(self.model_output_mode),
-                check_sigmoid=True,
+            pred = _forward_eval_pred(
+                model=model,
+                signal=x,
+                ref=r,
+                model_family=str(self.model_family),
+                model_output_mode=str(self.model_output_mode),
                 context=f"audit_sentinel/{tag}",
             )
             pred = pred.cpu().permute(0, 2, 3, 1).numpy()
@@ -1132,6 +1273,7 @@ class PeriodicAuditRunner:
             "tag": str(tag),
             "timestamp": float(time.time()),
             "stop_reason": str(stop_reason),
+            "model_family": str(self.model_family),
             "model_output_mode": str(self.model_output_mode),
             "train_npz_path": str(self.train_npz),
             "val_npz_path": str(self.val_npz),
@@ -1188,6 +1330,7 @@ class PeriodicAuditRunner:
         trend_row = {
             "epoch": int(epoch),
             "tag": str(tag),
+            "model_family": str(self.model_family),
             "model_output_mode": str(self.model_output_mode),
             "psnr_roi_normal": psnr_normal,
             "psnr_roi_refscale0": psnr_refscale0,
@@ -1324,6 +1467,15 @@ def main(
     ratio_gamma: float = typer.Option(1.0, "--ratio-gamma", help="ratio weight gamma (sum_gt_pow)"),
     ratio_valid_min_g: float = typer.Option(0.02, "--ratio-valid-min-g", help="ratio/logratio valid门控阈值(G_gt>=x)"),
     lambda_delta: float = typer.Option(0.0, "--lambda-delta", help="Residual delta regularization weight"),
+    lambda_ccm_reg: float = typer.Option(0.0, "--lambda-ccm-reg", help="CCM regularization weight"),
+    ccm_reg_alpha_b: float = typer.Option(1.0, "--ccm-reg-alpha-b", help="CCM regularization alpha on bias term"),
+    model_family: str = typer.Option("ref_unet", "--model-family", help="模型族: ref_unet|ccm_affine_v1|ccm_smallres_v1|ccm_smallres_v2"),
+    ccm_sm_scale: float = typer.Option(0.1, "--ccm-sm-scale", help="CCM matrix delta scale"),
+    ccm_sb_scale: float = typer.Option(0.05, "--ccm-sb-scale", help="CCM bias delta scale"),
+    delta_small_scale: float = typer.Option(0.10, "--delta-small-scale", help="ccm_smallres_v1 residual amplitude scale"),
+    g_guardrail_floor: float = typer.Option(0.02, "--g-guardrail-floor", help="ccm_smallres_v2 G-channel guardrail floor"),
+    g_guardrail_drop_max: float = typer.Option(0.05, "--g-guardrail-drop-max", help="ccm_smallres_v2 max allowed G drop vs pred_ccm"),
+    g_guardrail_enabled: bool = typer.Option(True, "--g-guardrail-enabled/--no-g-guardrail-enabled", help="Enable ccm_smallres_v2 G guardrail"),
     model_output_mode: str = typer.Option("direct", "--model-output-mode", help="模型输出模式: direct|residual"),
     ratio_mode: str = typer.Option("pixel", "--ratio-mode", help="ratio模式: pixel|roi_mean"),
     ratio_mask: str = typer.Option("auto", "--ratio-mask", help="ratio像素掩膜: auto|full|roi|brightness"),
@@ -1437,7 +1589,11 @@ def main(
     console.print("Val augment: OFF (forced)")
     ratio_mode = str(ratio_mode).strip().lower()
     model_output_mode = str(model_output_mode).strip().lower()
+    model_family = str(model_family).strip().lower()
     rgmean_form = str(rgmean_form).strip().lower()
+    if model_family not in ("ref_unet", "ccm_affine_v1", "ccm_smallres_v1", "ccm_smallres_v2"):
+        console.print(f"[bold red]Error: unsupported --model-family={model_family}[/bold red]")
+        raise typer.Exit(code=1)
     if ratio_mode not in ("pixel", "roi_mean"):
         console.print(f"[bold red]Error: unsupported --ratio-mode={ratio_mode}[/bold red]")
         raise typer.Exit(code=1)
@@ -1460,6 +1616,27 @@ def main(
         raise typer.Exit(code=1)
     if float(lambda_delta) < 0.0:
         console.print("[bold red]Error: --lambda-delta must be >= 0.[/bold red]")
+        raise typer.Exit(code=1)
+    if float(lambda_ccm_reg) < 0.0:
+        console.print("[bold red]Error: --lambda-ccm-reg must be >= 0.[/bold red]")
+        raise typer.Exit(code=1)
+    if float(ccm_reg_alpha_b) < 0.0:
+        console.print("[bold red]Error: --ccm-reg-alpha-b must be >= 0.[/bold red]")
+        raise typer.Exit(code=1)
+    if float(ccm_sm_scale) <= 0.0 or float(ccm_sb_scale) <= 0.0:
+        console.print("[bold red]Error: --ccm-sm-scale/--ccm-sb-scale must be > 0.[/bold red]")
+        raise typer.Exit(code=1)
+    if float(delta_small_scale) <= 0.0:
+        console.print("[bold red]Error: --delta-small-scale must be > 0.[/bold red]")
+        raise typer.Exit(code=1)
+    if float(g_guardrail_floor) < 0.0:
+        console.print("[bold red]Error: --g-guardrail-floor must be >= 0.[/bold red]")
+        raise typer.Exit(code=1)
+    if float(g_guardrail_drop_max) < 0.0:
+        console.print("[bold red]Error: --g-guardrail-drop-max must be >= 0.[/bold red]")
+        raise typer.Exit(code=1)
+    if model_family not in ("ccm_affine_v1", "ccm_smallres_v1", "ccm_smallres_v2") and float(lambda_ccm_reg) > 0.0:
+        console.print("[bold red]Error: --lambda-ccm-reg>0 requires --model-family ccm_affine_v1|ccm_smallres_v1|ccm_smallres_v2.[/bold red]")
         raise typer.Exit(code=1)
 
     lam_ratio_eff = float(effective_lambdas.get("lambda_ratio", 0.0))
@@ -1490,7 +1667,8 @@ def main(
         f"ratio={effective_lambdas['lambda_ratio']}, "
         f"logratio={effective_lambdas['lambda_logratio']}, "
         f"rgmean={effective_lambdas['lambda_rgmean']}, "
-        f"delta={float(lambda_delta)}"
+        f"delta={float(lambda_delta)}, ccm_reg={float(lambda_ccm_reg)} "
+        f"(model_family={model_family})"
     )
     
     # 检查数据文件
@@ -1721,6 +1899,13 @@ def main(
             audit_pool_as_warn=bool(audit_pool_as_warn),
             audit_signal_zero_min_drop_db=float(audit_signal_zero_min_drop_db),
             model_output_mode=str(model_output_mode),
+            model_family=str(model_family),
+            ccm_sm_scale=float(ccm_sm_scale),
+            ccm_sb_scale=float(ccm_sb_scale),
+            delta_small_scale=float(delta_small_scale),
+            g_guardrail_floor=float(g_guardrail_floor),
+            g_guardrail_drop_max=float(g_guardrail_drop_max),
+            g_guardrail_enabled=bool(g_guardrail_enabled),
         )
 
     if val_npz_path is not None:
@@ -1779,8 +1964,13 @@ def main(
 
     # 防呆：在训练开始前检查 ref 通道维
     first_batch = next(iter(train_loader))
+    signal_channels = int(first_batch[0].shape[1])
     ref_channels = int(first_batch[1].shape[1])
+    console.print(f"signal channels: expected 3, got {signal_channels}")
     console.print(f"ref_in channels: expected 9, got {ref_channels}")
+    if signal_channels != 3:
+        console.print("[bold red]Error: signal_in channel mismatch. Abort training.[/bold red]")
+        raise typer.Exit(code=1)
     if ref_channels != 9:
         console.print("[bold red]Error: ref_in channel mismatch. Abort training.[/bold red]")
         raise typer.Exit(code=1)
@@ -1788,13 +1978,20 @@ def main(
     # ==================== 初始化模型 ====================
     console.print("[bold]Initializing model...[/bold]")
     
-    model = RefGuidedUNet(
+    model = _build_stage2_model(
+        model_family=str(model_family),
         signal_channels=3,
         ref_channels=9,
         out_channels=3,
-        features=[64, 128, 256, 512]
+        ccm_sm_scale=float(ccm_sm_scale),
+        ccm_sb_scale=float(ccm_sb_scale),
+        delta_small_scale=float(delta_small_scale),
+        g_guardrail_floor=float(g_guardrail_floor),
+        g_guardrail_drop_max=float(g_guardrail_drop_max),
+        g_guardrail_enabled=bool(g_guardrail_enabled),
     ).to(device_obj)
     console.print("Model in_channels: signal=3, ref=9, total=12")
+    console.print(f"Model family: {model_family}")
     
     # 统计参数量
     total_params = sum(p.numel() for p in model.parameters())
@@ -1820,6 +2017,8 @@ def main(
         ratio_denom_min=ratio_denom_min,
         ratio_valid_min_g=ratio_valid_min_g,
         lambda_delta=float(lambda_delta),
+        lambda_ccm_reg=float(lambda_ccm_reg),
+        ccm_reg_alpha_b=float(ccm_reg_alpha_b),
         rgmean_form=rgmean_form,
         cosine_scope="full",
     ).to(device_obj)
@@ -1834,7 +2033,13 @@ def main(
         f"rgmean_form={rgmean_form}, ratio_eps={ratio_eps}, "
         f"ratio_weight_mode={ratio_weight_mode}, ratio_gamma={ratio_gamma}, "
         f"ratio_valid_min_g={ratio_valid_min_g}, use_roi_mask={use_roi_mask}, "
-        f"model_output_mode={model_output_mode}, lambda_delta={float(lambda_delta)})"
+        f"model_output_mode={model_output_mode}, lambda_delta={float(lambda_delta)}, "
+        f"model_family={model_family}, ccm_sm_scale={float(ccm_sm_scale)}, "
+        f"ccm_sb_scale={float(ccm_sb_scale)}, delta_small_scale={float(delta_small_scale)}, "
+        f"g_guardrail_floor={float(g_guardrail_floor)}, g_guardrail_drop_max={float(g_guardrail_drop_max)}, "
+        f"g_guardrail_enabled={bool(g_guardrail_enabled)}, "
+        f"lambda_ccm_reg={float(lambda_ccm_reg)}, "
+        f"ccm_reg_alpha_b={float(ccm_reg_alpha_b)})"
     )
 
     run_config = {
@@ -1859,16 +2064,26 @@ def main(
         },
         "loss": {
             "preset": str(loss_preset),
+            "model_family": str(model_family),
+            "ccm_sm_scale": float(ccm_sm_scale),
+            "ccm_sb_scale": float(ccm_sb_scale),
+            "delta_small_scale": float(delta_small_scale),
+            "g_guardrail_floor": float(g_guardrail_floor),
+            "g_guardrail_drop_max": float(g_guardrail_drop_max),
+            "g_guardrail_enabled": bool(g_guardrail_enabled),
             "lambda_cos_effective": float(effective_lambdas["lambda_cos"]),
             "lambda_ratio_effective": float(effective_lambdas["lambda_ratio"]),
             "lambda_logratio_effective": float(effective_lambdas["lambda_logratio"]),
             "lambda_rgmean_effective": float(effective_lambdas["lambda_rgmean"]),
             "lambda_delta_effective": float(lambda_delta),
+            "lambda_ccm_reg_effective": float(lambda_ccm_reg),
+            "ccm_reg_alpha_b": float(ccm_reg_alpha_b),
             "lambda_cos_input": float(lambda_cos),
             "lambda_ratio_input": (None if lambda_ratio is None else float(lambda_ratio)),
             "lambda_logratio_input": (None if lambda_logratio is None else float(lambda_logratio)),
             "lambda_rgmean_input": (None if lambda_rgmean is None else float(lambda_rgmean)),
             "lambda_delta_input": float(lambda_delta),
+            "lambda_ccm_reg_input": float(lambda_ccm_reg),
             "ratio_mode": str(ratio_mode),
             "model_output_mode": str(model_output_mode),
             "ratio_mask_input": str(ratio_mask),
@@ -1930,6 +2145,13 @@ def main(
             "audit_pool_as_warn": bool(audit_pool_as_warn),
             "audit_label_shuffle_min_drop_db_legacy_input": (None if audit_label_shuffle_min_drop_db is None else float(audit_label_shuffle_min_drop_db)),
             "audit_signal_zero_min_drop_db": float(audit_signal_zero_min_drop_db),
+            "model_family": str(model_family),
+            "ccm_sm_scale": float(ccm_sm_scale),
+            "ccm_sb_scale": float(ccm_sb_scale),
+            "delta_small_scale": float(delta_small_scale),
+            "g_guardrail_floor": float(g_guardrail_floor),
+            "g_guardrail_drop_max": float(g_guardrail_drop_max),
+            "g_guardrail_enabled": bool(g_guardrail_enabled),
             "model_output_mode": str(model_output_mode),
         },
     }
